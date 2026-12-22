@@ -1,0 +1,114 @@
+# ==============================================================================
+# fear_mamba: DINOv3 ViT-H+/16 (No Pooling) + Hybrid Mamba-2/Attention
+#             + Pretrained BAGEL-7B-MoT (4-bit LoRA)
+#             + Pretrained lerobot/pi05_base Flow-Matching Action Expert
+# Target Hardware: RTX 5090 (32 GB VRAM) | Dataset: All 900 HDF5 Episodes
+# ==============================================================================
+
+paths:
+  data_dir: "/mnt/B01819AF18197596/ecm2027_sim_data/Roco_ChamberTask"
+  save_dir: "./checkpoints"
+  norm_stats_cache: "./checkpoints/norm_stats_900ep.pt"
+
+task:
+  prompt: >-
+    Service the semiconductor chamber: lift off the chamber lid, extract the
+    old internal part, pack it into the box, wipe the chamber interior with the
+    sponge, unbox and install the replacement part, and close the chamber lid.
+
+dataset:
+  cameras:
+    - "first_person_camera_rgb"
+    - "left_hand_camera_rgb"
+    - "right_hand_camera_rgb"
+  state_key: "obs/joint_pos"
+  action_key: "actions"
+  image_size: 224
+  sample_stride: 3
+  val_ratio: 0.10
+  split_seed: 42
+  augment: true
+
+model:
+  # --- 1. Pretrained Vision Backbone (DINOv3 ViT-H+/16, ~840M, NO spatial pooling) ---
+  vision_model_id: "facebook/dinov3-vith16plus-pretrain-lvd1689m"
+  vision_embed_dim: 1280
+  freeze_vision: true
+  pool_spatial: false
+  patches_per_cam: 196      # 224 / 16 = 14 -> 14x14 = 196 tokens/cam -> 588 total across 3 cams
+
+  # --- 2. High-Level Policy (Hybrid Mamba-2 SSD + Native SDPA FlashAttention, Trained From Scratch) ---
+  d_model: 1024
+  n_layers: 8
+  attn_layer_indices: [3, 7]   # 6 pure-PyTorch Mamba-2 SSD layers + 2 SDPA Attention layers
+  mamba_d_state: 64
+  mamba_d_conv: 4
+  mamba_expand: 2
+  mamba_headdim: 64
+  mamba_chunk_size: 64
+  attn_num_heads: 16
+  high_level_latents: 64       # Perceiver bottleneck compressing 589 encoded tokens for fast cross-attn
+  dropout: 0.05
+
+  # --- 3. Pretrained World Model (BAGEL-7B-MoT, 4-bit NF4 + LoRA) ---
+  use_bagel: true
+  bagel_model_id: "ByteDance-Seed/BAGEL-7B-MoT"
+  bagel_load_in_4bit: true
+  bagel_lora_r: 16
+  bagel_lora_alpha: 32
+  bagel_lora_dropout: 0.05
+  bagel_context_tokens: 32
+
+  # --- 4. Pretrained Flow-Matching Action Expert (lerobot/pi05_base) ---
+  pi05_model_id: "lerobot/pi05_base"
+  load_pretrained_pi05: true
+  expert_hidden_size: 1024
+  expert_intermediate_size: 4096
+  expert_num_layers: 18
+  expert_num_heads: 8
+  expert_num_kv_heads: 1
+  expert_head_dim: 256
+  num_flow_steps: 10
+
+  # --- GalBot-Mobile Dimensions ---
+  state_dim: 77
+  action_dim: 20
+  chunk_size: 16
+  execute_steps: 8             # Receding-horizon chunk execution (no ACT temporal ensembling, no sticky gripper)
+
+training:
+  precision: "bfloat16"
+  use_8bit_adamw: true
+  gradient_checkpointing: true
+  batch_size: 4                # Fits RTX 5090 (32 GB) comfortably (~18-20 GB peak)
+  grad_accum_steps: 16         # 4 x 16 = 64 effective batch size
+  max_steps: 60000
+  learning_rate: 1.5e-4
+  bagel_lora_lr: 5.0e-5
+  weight_decay: 1.0e-2
+  warmup_steps: 2000
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  state_noise_std: 0.015
+  ema_decay: 0.999
+  num_workers: 8
+  pin_memory: true
+
+  # --- Checkpointing & Loss-Saturation Early Stopping ---
+  eval_every_steps: 2500
+  eval_max_batches: 100
+  resume_save_every_steps: 2500
+  milestone_every_steps: 15000
+  early_stop_min_steps: 15000
+  early_stop_patience: 4       # 4 consecutive evals (10,000 steps) without improvement -> stop cleanly
+  early_stop_min_delta: 1.0e-4
+
+  # --- Flow Matching Action Loss Weights ---
+  eef_weight: 2.5
+  grip_weight: 2.0
+  quat_weight: 2.5
+  base_weight: 1.0
+
+wandb:
+  project: "ecm2027-fear-mamba"
+  mode: "online"

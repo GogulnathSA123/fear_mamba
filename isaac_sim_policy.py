@@ -1,0 +1,167 @@
+"""Isaac Sim BasePolicy adapter for fear_mamba (Receding-Horizon Action-Chunk Queue, NO temporal ensembling, NO sticky gripper)."""
+
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+import sys
+from typing import Any, Deque, Dict, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torchvision.transforms as T
+
+ECM_TRACK_REPO = Path("/mnt/B01819AF18197596/ecm2027_sim_track")
+if ECM_TRACK_REPO.exists() and str(ECM_TRACK_REPO) not in sys.path:
+    sys.path.insert(0, str(ECM_TRACK_REPO))
+
+try:
+    from policy.base import BasePolicy
+except ImportError:
+    class BasePolicy:  # type: ignore[no-redef]
+        def __init__(self, usr_args: Dict[str, Any]):
+            self.usr_args = usr_args
+            self.model = None
+            self.instruction = ""
+            self.get_model(usr_args)
+
+from .model_pi05_bagel import FearMambaPolicy
+
+
+class FearMambaIsaacSimPolicy(BasePolicy):
+    """Closed-loop Isaac Sim / gRPC policy using receding-horizon flow-matching action chunks."""
+
+    def get_model(self, usr_args: Dict[str, Any]) -> Any:
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt_path = usr_args["checkpoint"]
+        use_ema = bool(usr_args.get("use_ema", True))
+        disable_bagel = bool(usr_args.get("disable_bagel", False))
+        mock_backbones = bool(usr_args.get("mock_backbones", False))
+
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        self.cfg = ckpt["config"]
+        if disable_bagel:
+            self.cfg["model"]["use_bagel"] = False
+
+        mcfg = self.cfg["model"]
+        self.state_dim = int(mcfg["state_dim"])
+        self.action_dim = int(mcfg["action_dim"])
+        self.chunk_size = int(mcfg["chunk_size"])
+        self.execute_steps = int(usr_args.get("execute_steps") or mcfg.get("execute_steps", 8))
+        self.num_flow_steps = int(usr_args.get("num_flow_steps") or mcfg.get("num_flow_steps", 10))
+        self.image_size = int(self.cfg["dataset"]["image_size"])
+        self.resize = T.Resize((self.image_size, self.image_size), antialias=True)
+
+        self.model = FearMambaPolicy(self.cfg, mock_backbones=mock_backbones).to(self.device)
+        if "norm_stats" in ckpt:
+            self.model.set_norm_stats(ckpt["norm_stats"])
+
+        sd_key = "ema_state_dict" if (use_ema and "ema_state_dict" in ckpt) else "trainable_state_dict"
+        self.model.load_trainable_state_dict(ckpt[sd_key])
+        self.model.eval()
+        print(
+            f"[FearMambaIsaacSimPolicy] Loaded '{ckpt_path}' ({sd_key}, step={ckpt.get('global_step', '?')}, "
+            f"execute_steps={self.execute_steps}/{self.chunk_size}, flow_steps={self.num_flow_steps}).",
+            flush=True,
+        )
+
+        self.reset_model()
+        return self.model
+
+    def reset_model(self) -> None:
+        self.action_queue: Deque[np.ndarray] = deque()
+        self.step_idx = 0
+        self.num_queries = 0
+
+    def _extract_images(self, policy_obs: Dict[str, Any]) -> torch.Tensor:
+        head_cam = left_wrist = right_wrist = None
+        for k, v in policy_obs.items():
+            if "first_person" in k and head_cam is None:
+                head_cam = v
+            elif "left_hand" in k and left_wrist is None:
+                left_wrist = v
+            elif "right_hand" in k and right_wrist is None:
+                right_wrist = v
+
+        tensors = []
+        for cam in (head_cam, left_wrist, right_wrist):
+            if cam is not None:
+                t = cam if torch.is_tensor(cam) else torch.from_numpy(cam)
+                if t.dim() == 4:
+                    t = t.squeeze(0)
+                if t.shape[-1] == 3:
+                    t = t.permute(2, 0, 1)
+                t = t.float()
+                if t.max() > 1.0:
+                    t = t / 255.0
+                t = self.resize(t).clamp(0.0, 1.0)
+            else:
+                t = torch.zeros(3, self.image_size, self.image_size)
+            tensors.append(t)
+        return torch.stack(tensors, dim=0).unsqueeze(0).to(self.device)  # [1, 3, 3, 224, 224]
+
+    def _extract_state(self, policy_obs: Dict[str, Any]) -> torch.Tensor:
+        raw = policy_obs.get("state", policy_obs.get("joint_pos", None))
+        if raw is None:
+            return torch.zeros(1, self.state_dim, device=self.device)
+        st = raw if torch.is_tensor(raw) else torch.from_numpy(raw)
+        if st.dim() == 2:
+            st = st.squeeze(0)
+        st = st.float().to(self.device)
+        if st.shape[0] < self.state_dim:
+            st = F.pad(st, (0, self.state_dim - st.shape[0]))
+        elif st.shape[0] > self.state_dim:
+            st = st[: self.state_dim]
+        return st.unsqueeze(0)
+
+    @torch.no_grad()
+    def get_action(self, obs: Optional[Dict[str, Any]] = None) -> np.ndarray:
+        if obs is None:
+            return np.zeros(self.action_dim, dtype=np.float32)
+
+        # Standard pi0 / pi0.5 receding-horizon chunk queue (no temporal ensembling, no sticky gripper)
+        if not self.action_queue:
+            policy_obs = obs.get("policy", obs)
+            images = self._extract_images(policy_obs)
+            state = self._extract_state(policy_obs)
+            use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                chunk = self.model.sample_actions(images, state, num_steps=self.num_flow_steps)
+            chunk_np = chunk.squeeze(0).detach().cpu().numpy().astype(np.float32)
+            for i in range(min(self.execute_steps, chunk_np.shape[0])):
+                self.action_queue.append(chunk_np[i])
+            self.num_queries += 1
+
+        action = self.action_queue.popleft()
+        self.step_idx += 1
+        return action.astype(np.float32)
+
+    def eval(
+        self,
+        task_env: Any,
+        observation: Dict[str, Any],
+        usr_args: Dict[str, Any],
+        video_writer: Any = None,
+    ) -> bool:
+        """Closed-loop local Isaac Lab rollout implementing BasePolicy.eval."""
+        time_out_limit = int(usr_args.get("time_out_limit", 10000))
+        camera_keys = ["first_person_camera_rgb", "left_hand_camera_rgb", "right_hand_camera_rgb"]
+        obs = observation
+        success = False
+        self.reset_model()
+
+        for _ in range(time_out_limit):
+            if video_writer is not None and hasattr(self, "add_video_frame"):
+                self.add_video_frame(video_writer, obs, camera_keys)
+            action = self.get_action(obs)
+            act_tensor = torch.as_tensor(action, device=self.device, dtype=torch.float32).unsqueeze(0)
+            obs, _, terminated, truncated, _ = task_env.step(act_tensor)
+            done_term = bool(terminated.any().item()) if torch.is_tensor(terminated) else bool(terminated)
+            done_trunc = bool(truncated.any().item()) if torch.is_tensor(truncated) else bool(truncated)
+            if done_term:
+                success = True
+                break
+            if done_trunc:
+                break
+        return success

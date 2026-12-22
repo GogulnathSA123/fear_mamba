@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.mp4
+wandb/
+eval_grpc_logs/
+.pytest_cache/
+.DS_Store
