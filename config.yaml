@@ -110,5 +110,12 @@ training:
   base_weight: 1.0
 
 wandb:
-  project: "ecm2027-fear-mamba"
+  project: "ecm_2027world"
+  entity: null
   mode: "online"
+
+huggingface:
+  enabled: true
+  repo_id: "Gogul99/ecm_2027world"
+  private: true
+  push_every_checkpoint: true

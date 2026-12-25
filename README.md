@@ -43,11 +43,14 @@ Resume from a crash/stop:
 bash run_train_rtx5090.sh --data-dir /path/to/Roco_ChamberTask --resume ./checkpoints/latest_resume.pt
 ```
 
-### Checkpointing & Loss-Saturation Early Stopping
+### Checkpointing, Logging, W&B & Hugging Face Hub Push
 All inference checkpoints save **only trainable weights + EMA (`decay=0.999`) + normalization stats + config** (~1.1 GB each, never frozen DINOv3 or frozen 4-bit BAGEL base weights) using atomic writes:
 - `checkpoints/best_val.pt` — lowest EMA validation flow-matching loss
 - `checkpoints/latest_resume.pt` — overwritten every `2,500` steps with full optimizer/scheduler state for crash recovery
 - `checkpoints/step_015000.pt`, `step_030000.pt`, `step_045000.pt`, `final.pt` — permanent milestone snapshots every `15,000` steps
+- `checkpoints/train_metrics.csv` & `checkpoints/logs/train_<timestamp>.log` — CSV metrics + full stdout/stderr training log
+- **W&B:** logs train/val losses, LR, VRAM, and step time to project `ecm_2027world` (override with `WANDB_PROJECT`, `WANDB_ENTITY`, `WANDB_RUN_NAME`, `WANDB_MODE`).
+- **Hugging Face Hub:** pushes **every checkpoint** (`best_val.pt`, `latest_resume.pt`, `step_*.pt`, `final.pt`/`early_stop_final.pt`, `norm_stats_900ep.pt`, `config.yaml`, `train_metrics.csv`, and the final `logs/train_<timestamp>.log`) automatically to private repo `Gogul99/ecm_2027world` (override with `HF_REPO_ID`, `HF_PRIVATE=0|1`, `HF_PUSH=0|1`).
 - **Early stopping:** after `15,000` steps, stops cleanly (`early_stop_final.pt`) if EMA `val_loss` fails to improve by `>= 1e-4` for `4` consecutive evaluations (`10,000` steps).
 
 ---
