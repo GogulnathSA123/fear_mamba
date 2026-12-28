@@ -480,6 +480,16 @@ def main() -> None:
             flush=True,
         )
 
+    if bool(tcfg.get("compile_modules", False)) and device.type == "cuda" and not args.mock_backbones:
+        try:
+            print("[train_rtx5090] Compiling vision backbone, high_level encoder, and action_expert layers in-place...", flush=True)
+            model.vision.backbone.compile()
+            model.high_level.compile()
+            for layer in model.action_expert.layers:
+                layer.compile()
+        except Exception as exc:
+            print(f"[train_rtx5090] Skipping torch.compile ({exc}).", flush=True)
+
     # 3. Logging (CSV + W&B + Hugging Face Hub checkpoint uploader)
     hf_cfg = cfg.get("huggingface", {})
     hf_uploader = HFCheckpointUploader(

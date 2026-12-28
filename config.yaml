@@ -6,7 +6,7 @@
 # ==============================================================================
 
 paths:
-  data_dir: "/mnt/B01819AF18197596/ecm2027_sim_data/Roco_ChamberTask"
+  data_dir: "/ocean/ecm2027_full900_fast224"
   save_dir: "./checkpoints"
   norm_stats_cache: "./checkpoints/norm_stats_900ep.pt"
 
@@ -30,12 +30,12 @@ dataset:
   augment: true
 
 model:
-  # --- 1. Pretrained Vision Backbone (DINOv3 ViT-H+/16, ~840M, NO spatial pooling) ---
-  vision_model_id: "facebook/dinov3-vith16plus-pretrain-lvd1689m"
-  vision_embed_dim: 1280
+  # --- 1. Pretrained Vision Backbone (Ungated DINOv2-Giant w/ Registers, ~1.1B, NO spatial pooling) ---
+  vision_model_id: "facebook/dinov2-with-registers-giant"
+  vision_embed_dim: 1536
   freeze_vision: true
   pool_spatial: false
-  patches_per_cam: 196      # 224 / 16 = 14 -> 14x14 = 196 tokens/cam -> 588 total across 3 cams
+  patches_per_cam: 256      # 224 / 14 = 16 -> 16x16 = 256 tokens/cam -> 768 total across 3 cams
 
   # --- 2. High-Level Policy (Hybrid Mamba-2 SSD + Native SDPA FlashAttention, Trained From Scratch) ---
   d_model: 1024
@@ -79,9 +79,10 @@ model:
 training:
   precision: "bfloat16"
   use_8bit_adamw: true
-  gradient_checkpointing: true
-  batch_size: 4                # Fits RTX 5090 (32 GB) comfortably (~18-20 GB peak)
-  grad_accum_steps: 16         # 4 x 16 = 64 effective batch size
+  gradient_checkpointing: false # Mamba-2 & pi0.5 uncheckpointed for speed (4-bit BAGEL stays checkpointed)
+  compile_modules: true         # In-place torch.compile on DINOv2, Mamba-2, and pi0.5 layers (exact same weights/keys)
+  batch_size: 8                 # 8 x 8 = 64 effective batch size (uses spare RTX 5090 VRAM for faster steps)
+  grad_accum_steps: 8
   max_steps: 60000
   learning_rate: 1.5e-4
   bagel_lora_lr: 5.0e-5
@@ -99,8 +100,8 @@ training:
   eval_max_batches: 100
   resume_save_every_steps: 2500
   milestone_every_steps: 15000
-  early_stop_min_steps: 15000
-  early_stop_patience: 4       # 4 consecutive evals (10,000 steps) without improvement -> stop cleanly
+  early_stop_min_steps: 999999 # Disabled so training runs full 60,000 steps
+  early_stop_patience: 999
   early_stop_min_delta: 1.0e-4
 
   # --- Flow Matching Action Loss Weights ---
@@ -117,5 +118,5 @@ wandb:
 huggingface:
   enabled: true
   repo_id: "Gogul99/ecm_2027world"
-  private: true
+  private: false
   push_every_checkpoint: true

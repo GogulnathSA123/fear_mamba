@@ -51,9 +51,12 @@ def run_smoke_test() -> None:
     state = torch.randn(bsz, 77)
     actions = torch.randn(bsz, 16, 20)
 
-    # 1. Verify NO spatial pooling: 3 * 196 = 588 visual tokens
+    # 1. Verify NO spatial pooling: 3 * patches_per_cam unpooled visual tokens
+    expected_tokens = 3 * int(cfg["model"]["patches_per_cam"])
     vis_tokens = model.vision(images)
-    assert vis_tokens.shape == (bsz, 588, 64), f"Expected (2, 588, 64), got {vis_tokens.shape}"
+    assert vis_tokens.shape == (bsz, expected_tokens, 64), (
+        f"Expected (2, {expected_tokens}, 64), got {vis_tokens.shape}"
+    )
 
     # 2. Verify forward + backward flow-matching loss + EMA update
     loss, metrics = model.forward_loss(images, state, actions, state_noise_std=0.01)

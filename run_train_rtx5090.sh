@@ -33,7 +33,7 @@ fi
 
 # Hugging Face Hub checkpoint push defaults (every checkpoint pushed live + full log at exit)
 export HF_REPO_ID="${HF_REPO_ID:-Gogul99/ecm_2027world}"
-export HF_PRIVATE="${HF_PRIVATE:-1}"
+export HF_PRIVATE="${HF_PRIVATE:-0}"
 export HF_PUSH="${HF_PUSH:-1}"
 
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"

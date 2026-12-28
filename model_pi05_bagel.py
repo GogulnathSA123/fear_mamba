@@ -78,7 +78,9 @@ class DINOv3NoPoolBackbone(nn.Module):
         self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), persistent=False)
 
         if mock:
-            self.backbone = nn.Conv2d(3, embed_dim, kernel_size=16, stride=16)
+            grid = max(1, int(round(math.sqrt(patches_per_cam))))
+            mock_patch = max(1, 224 // grid)
+            self.backbone = nn.Conv2d(3, embed_dim, kernel_size=mock_patch, stride=mock_patch)
             self.num_register_tokens = 0
         else:
             from transformers import AutoModel
@@ -441,6 +443,177 @@ class HybridMamba2AttentionEncoder(nn.Module):
 # ==============================================================================
 
 
+def _load_bagel_understanding_backbone(
+    model_id: str,
+    quant_cfg: Any,
+    compute_dtype: torch.dtype,
+) -> Tuple[nn.Module, int]:
+    """Load BAGEL-7B-MoT's Qwen2+QK-Norm understanding backbone from ema.safetensors (supports 4-bit NF4)."""
+    import json
+    from pathlib import Path
+    from huggingface_hub import hf_hub_download
+    from transformers import AutoModel
+    from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
+    from transformers.models.qwen2.modeling_qwen2 import (
+        ALL_ATTENTION_FUNCTIONS,
+        Qwen2Attention,
+        Qwen2Model,
+        Qwen2PreTrainedModel,
+        Qwen2RMSNorm,
+        apply_rotary_pos_emb,
+        eager_attention_forward,
+    )
+
+    model_path = Path(model_id)
+    if model_path.is_dir() and (model_path / "config.json").exists():
+        cfg_file = model_path / "config.json"
+    else:
+        cfg_file = Path(hf_hub_download(repo_id=model_id, filename="config.json"))
+
+    with open(cfg_file, "r", encoding="utf-8") as f:
+        raw_cfg = json.load(f)
+
+    # Fallback to standard AutoModel if a custom non-BAGEL model_id is configured
+    if raw_cfg.get("model_type") != "bagel" and "llm_config" not in raw_cfg:
+        base = AutoModel.from_pretrained(
+            model_id,
+            quantization_config=quant_cfg,
+            dtype=compute_dtype,
+            trust_remote_code=True,
+            low_cpu_mem_usage=True,
+        )
+        hidden_dim = int(getattr(base.config, "hidden_size", 3584))
+        return base, hidden_dim
+
+    llm_dict = dict(raw_cfg.get("llm_config", {}))
+    qk_norm = bool(llm_dict.pop("qk_norm", True))
+    llm_dict.pop("layer_module", None)
+    qwen_cfg = Qwen2Config(**llm_dict)
+    qwen_cfg.qk_norm = qk_norm
+
+    class BagelQwen2Attention(Qwen2Attention):
+        """BAGEL's Qwen2 self-attention with per-head RMSNorm (q_norm / k_norm)."""
+
+        def __init__(self, config: Qwen2Config, layer_idx: int) -> None:
+            super().__init__(config, layer_idx)
+            self.use_qk_norm = bool(getattr(config, "qk_norm", True))
+            if self.use_qk_norm:
+                self.q_norm = Qwen2RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+                self.k_norm = Qwen2RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+            attention_mask: Optional[torch.Tensor] = None,
+            past_key_values: Any = None,
+            **kwargs: Any,
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, self.head_dim)
+
+            q = self.q_proj(hidden_states).view(hidden_shape)
+            k = self.k_proj(hidden_states).view(hidden_shape)
+            if self.use_qk_norm:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+            query_states = q.transpose(1, 2)
+            key_states = k.transpose(1, 2)
+            value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+            cos, sin = position_embeddings
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+            if past_key_values is not None:
+                key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
+            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+            return self.o_proj(attn_output), attn_weights
+
+    class BagelQwen2Model(Qwen2Model):
+        def __init__(self, config: Qwen2Config) -> None:
+            super().__init__(config)
+            for idx, layer in enumerate(self.layers):
+                layer.self_attn = BagelQwen2Attention(config, idx)
+
+    class _BagelLanguageModelContainer(nn.Module):
+        def __init__(self, config: Qwen2Config) -> None:
+            super().__init__()
+            self.model = BagelQwen2Model(config)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.model.embed_tokens
+
+        def set_input_embeddings(self, value: nn.Module) -> None:
+            self.model.embed_tokens = value
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            return self.model(*args, **kwargs)
+
+    class BagelUnderstandingBackbone(Qwen2PreTrainedModel):
+        _no_split_modules = ["Qwen2DecoderLayer"]
+
+        def __init__(self, config: Qwen2Config) -> None:
+            super().__init__(config)
+            self.language_model = _BagelLanguageModelContainer(config)
+            self.post_init()
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.language_model.model.embed_tokens
+
+        def set_input_embeddings(self, value: nn.Module) -> None:
+            self.language_model.model.embed_tokens = value
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            return self.language_model.model(*args, **kwargs)
+
+    if model_path.is_dir():
+        ema_file = model_path / "ema.safetensors"
+        if not ema_file.exists():
+            ema_file = model_path / "model.safetensors"
+    else:
+        ema_file = Path(hf_hub_download(repo_id=model_id, filename="ema.safetensors"))
+
+    # Create a lightweight symlinked directory view so HF from_pretrained streams ONLY
+    # language_model.model.* into 4-bit NF4 without requiring ae.safetensors from the index.
+    view_dir = ema_file.parent / "_bagel_und_hf_view"
+    view_dir.mkdir(parents=True, exist_ok=True)
+    link_target = view_dir / "model.safetensors"
+    if link_target.is_symlink() or link_target.exists():
+        if link_target.resolve() != ema_file.resolve():
+            link_target.unlink()
+            link_target.symlink_to(ema_file.resolve())
+    else:
+        link_target.symlink_to(ema_file.resolve())
+    qwen_cfg.save_pretrained(view_dir)
+
+    load_kwargs: Dict[str, Any] = {
+        "config": qwen_cfg,
+        "torch_dtype": compute_dtype,
+        "low_cpu_mem_usage": True,
+    }
+    if quant_cfg is not None:
+        load_kwargs["quantization_config"] = quant_cfg
+        load_kwargs["device_map"] = {"": torch.cuda.current_device()}
+
+    base = BagelUnderstandingBackbone.from_pretrained(str(view_dir), **load_kwargs)
+    return base, int(qwen_cfg.hidden_size)
+
+
 class BagelWorldModelWrapper(nn.Module):
     """Wraps ByteDance-Seed/BAGEL-7B-MoT in 4-bit NF4 + LoRA to provide world-model context tokens."""
 
@@ -455,6 +628,7 @@ class BagelWorldModelWrapper(nn.Module):
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
         enabled: bool = True,
+        inference_only: bool = False,
     ) -> None:
         super().__init__()
         self.enabled = enabled
@@ -471,7 +645,7 @@ class BagelWorldModelWrapper(nn.Module):
             return
 
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-        from transformers import AutoModel, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoTokenizer, BitsAndBytesConfig
 
         print(f"[BagelWorldModelWrapper] Loading '{model_id}' (4bit={load_in_4bit}, LoRA r={lora_r})...", flush=True)
         quant_cfg = (
@@ -484,17 +658,20 @@ class BagelWorldModelWrapper(nn.Module):
             if (load_in_4bit and torch.cuda.is_available())
             else None
         )
+        compute_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-        base = AutoModel.from_pretrained(
-            model_id,
-            quantization_config=quant_cfg,
-            torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
-            trust_remote_code=True,
-            low_cpu_mem_usage=True,
+        base, self._bagel_hidden_dim = _load_bagel_understanding_backbone(
+            model_id=model_id,
+            quant_cfg=quant_cfg,
+            compute_dtype=compute_dtype,
         )
-        if quant_cfg is not None:
-            base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+        if quant_cfg is not None and not inference_only:
+            base = prepare_model_for_kbit_training(
+                base,
+                use_gradient_checkpointing=True,
+                gradient_checkpointing_kwargs={"use_reentrant": False},
+            )
 
         # Attach LoRA to language/world-model attention projections
         lora_cfg = LoraConfig(
@@ -505,15 +682,6 @@ class BagelWorldModelWrapper(nn.Module):
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
         )
         self.bagel = get_peft_model(base, lora_cfg)
-
-        # Detect hidden dimension robustly across BAGEL config layouts
-        cfg = base.config
-        if hasattr(cfg, "llm_config") and hasattr(cfg.llm_config, "hidden_size"):
-            self._bagel_hidden_dim = int(cfg.llm_config.hidden_size)
-        elif hasattr(cfg, "hidden_size"):
-            self._bagel_hidden_dim = int(cfg.hidden_size)
-        else:
-            self._bagel_hidden_dim = 3584  # Qwen2.5-7B default inside BAGEL-7B-MoT
 
         # Pre-tokenize fixed ChamberServiceTask prompt once
         enc = self.tokenizer(task_prompt, return_tensors="pt", add_special_tokens=True)
@@ -776,7 +944,12 @@ class Pi05PretrainedFlowExpert(nn.Module):
 class FearMambaPolicy(nn.Module):
     """Complete fear_mamba VLA policy combining DINOv3 + Hybrid Mamba-2/Attn + BAGEL + pi0.5 Flow Expert."""
 
-    def __init__(self, cfg: Dict[str, Any], mock_backbones: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        mock_backbones: bool = False,
+        inference_only: bool = False,
+    ) -> None:
         super().__init__()
         mcfg = cfg["model"]
         tcfg = cfg.get("training", {})
@@ -786,7 +959,7 @@ class FearMambaPolicy(nn.Module):
         self.action_dim = int(mcfg["action_dim"])
         self.chunk_size = int(mcfg["chunk_size"])
         self.num_flow_steps = int(mcfg.get("num_flow_steps", 10))
-        grad_ckpt = bool(tcfg.get("gradient_checkpointing", True))
+        grad_ckpt = False if inference_only else bool(tcfg.get("gradient_checkpointing", True))
 
         self.register_buffer("state_mean", torch.zeros(self.state_dim))
         self.register_buffer("state_std", torch.ones(self.state_dim))
@@ -835,6 +1008,7 @@ class FearMambaPolicy(nn.Module):
             lora_alpha=int(mcfg.get("bagel_lora_alpha", 32)),
             lora_dropout=float(mcfg.get("bagel_lora_dropout", 0.05)),
             enabled=use_bagel,
+            inference_only=inference_only,
         )
 
         self.hl_to_expert = (

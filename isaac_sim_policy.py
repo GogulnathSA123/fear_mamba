@@ -53,12 +53,32 @@ class FearMambaIsaacSimPolicy(BasePolicy):
         self.image_size = int(self.cfg["dataset"]["image_size"])
         self.resize = T.Resize((self.image_size, self.image_size), antialias=True)
 
-        self.model = FearMambaPolicy(self.cfg, mock_backbones=mock_backbones).to(self.device)
+        self.model = FearMambaPolicy(self.cfg, mock_backbones=mock_backbones, inference_only=True)
         if "norm_stats" in ckpt:
             self.model.set_norm_stats(ckpt["norm_stats"])
 
         sd_key = "ema_state_dict" if (use_ema and "ema_state_dict" in ckpt) else "trainable_state_dict"
         self.model.load_trainable_state_dict(ckpt[sd_key])
+
+        use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        infer_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        self.model.state_mean = self.model.state_mean.to(self.device)
+        self.model.state_std = self.model.state_std.to(self.device)
+        self.model.action_mean = self.model.action_mean.to(self.device)
+        self.model.action_std = self.model.action_std.to(self.device)
+        self.model.vision.to(self.device)
+        self.model.high_level.to(device=self.device, dtype=infer_dtype)
+        self.model.hl_to_expert.to(device=self.device, dtype=infer_dtype)
+        self.model.action_expert.to(device=self.device, dtype=infer_dtype)
+        if getattr(self.model.world_model, "enabled", False):
+            wm = self.model.world_model
+            wm.vis_to_bagel.to(device=self.device, dtype=infer_dtype)
+            wm.out_proj.to(device=self.device, dtype=infer_dtype)
+            wm.ctx_resampler.to(device=self.device, dtype=infer_dtype)
+            wm.prompt_ids = wm.prompt_ids.to(self.device)
+            wm.prompt_mask = wm.prompt_mask.to(self.device)
+            if not bool(mcfg.get("bagel_load_in_4bit", True)) and wm.bagel is not None:
+                wm.bagel.to(device=self.device, dtype=infer_dtype)
         self.model.eval()
         print(
             f"[FearMambaIsaacSimPolicy] Loaded '{ckpt_path}' ({sd_key}, step={ckpt.get('global_step', '?')}, "

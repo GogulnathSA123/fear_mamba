@@ -10,5 +10,6 @@ checkpoints/
 *.mp4
 wandb/
 eval_grpc_logs/
+eval_results/
 .pytest_cache/
 .DS_Store
