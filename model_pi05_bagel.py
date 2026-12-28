@@ -527,9 +527,15 @@ def _load_bagel_understanding_backbone(
             if past_key_values is not None:
                 key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
-            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-                self.config._attn_implementation, eager_attention_forward
-            )
+            attn_impl = getattr(self.config, "_attn_implementation", "eager")
+            if hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+                attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                    attn_impl, eager_attention_forward
+                )
+            elif attn_impl != "eager" and attn_impl in ALL_ATTENTION_FUNCTIONS:
+                attention_interface = ALL_ATTENTION_FUNCTIONS[attn_impl]
+            else:
+                attention_interface = eager_attention_forward
             attn_output, attn_weights = attention_interface(
                 self,
                 query_states,
