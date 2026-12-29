@@ -48,11 +48,18 @@ class FearMambaIsaacSimPolicy(BasePolicy):
         self.state_dim = int(mcfg["state_dim"])
         self.action_dim = int(mcfg["action_dim"])
         self.chunk_size = int(mcfg["chunk_size"])
-        self.execute_steps = int(usr_args.get("execute_steps") or mcfg.get("execute_steps", 8))
-        self.num_flow_steps = int(usr_args.get("num_flow_steps") or mcfg.get("num_flow_steps", 10))
+        self.execute_steps = int(usr_args.get("execute_steps") or mcfg.get("execute_steps", 6))
+        self.num_flow_steps = int(usr_args.get("num_flow_steps") or mcfg.get("num_flow_steps", 20))
         self.num_samples = int(usr_args.get("num_samples", 1 if mock_backbones else 4))
         self.base_deadzone = float(usr_args.get("base_deadzone", 0.08))
         self.base_alpha = float(usr_args.get("base_alpha", 0.25))
+        self.base_park_deadzone = float(usr_args.get("base_park_deadzone", 0.22))
+        self.base_unpark_thresh = float(usr_args.get("base_unpark_thresh", 0.35))
+        self.max_reverse_vx = float(usr_args.get("max_reverse_vx", 0.06))
+        self.chunk_blend_alpha = float(usr_args.get("chunk_blend_alpha", 1.0))
+        self.left_close_thresh = float(usr_args.get("left_close_thresh", 0.65))
+        self.right_close_thresh = float(usr_args.get("right_close_thresh", 0.0))
+        self.last_raw_grip = (1.0, 1.0)
         self.image_size = int(self.cfg["dataset"]["image_size"])
         self.resize = T.Resize((self.image_size, self.image_size), antialias=True)
 
@@ -94,9 +101,12 @@ class FearMambaIsaacSimPolicy(BasePolicy):
 
     def reset_model(self) -> None:
         self.action_queue: Deque[np.ndarray] = deque()
+        self.prev_chunk_tail: Optional[np.ndarray] = None
         self.step_idx = 0
         self.num_queries = 0
         self.prev_base = np.zeros(4, dtype=np.float32)
+        self.base_quiet_steps = 0
+        self.base_parked = False
 
     def _extract_images(self, policy_obs: Dict[str, Any]) -> torch.Tensor:
         head_cam = left_wrist = right_wrist = None
@@ -169,30 +179,105 @@ class FearMambaIsaacSimPolicy(BasePolicy):
                         actions_k[..., sl] = torch.where(dots < 0, -q, q)
 
                     chunk = actions_k.mean(dim=0, keepdim=True)
-                    # Majority-close voting for binary grippers [14:16] so close (<0) never averages to 0
+                    # Majority-close voting for binary grippers [14:16] using per-gripper close thresholds
+                    # (left gripper has mean=+0.977, std=0.212 in demos so -1.0 is -9.3 sigma; dipping below
+                    # left_close_thresh indicates a close intent that would otherwise stay >0 and stay open).
                     grips_k = actions_k[..., 14:16]
-                    close_votes = (grips_k < 0.0).float().mean(dim=0, keepdim=True)
+                    raw_mean_grip = grips_k.mean(dim=0)  # [H, 2]
+                    self.last_raw_grip = (
+                        float(raw_mean_grip[0, 0].item()),
+                        float(raw_mean_grip[0, 1].item()),
+                    )
+                    thresh = torch.tensor(
+                        [self.left_close_thresh, self.right_close_thresh],
+                        device=grips_k.device,
+                        dtype=grips_k.dtype,
+                    ).view(1, 1, 2)
+                    close_votes = (grips_k < thresh).float().mean(dim=0, keepdim=True)
                     chunk[..., 14:16] = torch.where(
                         close_votes >= 0.5,
-                        grips_k.min(dim=0, keepdim=True).values,
-                        grips_k.max(dim=0, keepdim=True).values,
+                        torch.full_like(chunk[..., 14:16], -1.0),
+                        torch.full_like(chunk[..., 14:16], 1.0),
                     )
                     for sl in (slice(3, 7), slice(10, 14)):
                         q = chunk[..., sl]
                         chunk[..., sl] = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-6)
                 else:
                     chunk = self.model.sample_actions(images, state, num_steps=self.num_flow_steps)
+                    self.last_raw_grip = (
+                        float(chunk[0, 0, 14].item()),
+                        float(chunk[0, 0, 15].item()),
+                    )
+                    thresh = torch.tensor(
+                        [self.left_close_thresh, self.right_close_thresh],
+                        device=chunk.device,
+                        dtype=chunk.dtype,
+                    ).view(1, 1, 2)
+                    chunk[..., 14:16] = torch.where(
+                        chunk[..., 14:16] < thresh,
+                        torch.full_like(chunk[..., 14:16], -1.0),
+                        torch.full_like(chunk[..., 14:16], 1.0),
+                    )
             chunk_np = chunk.squeeze(0).detach().cpu().numpy().astype(np.float32)
-            for i in range(min(self.execute_steps, chunk_np.shape[0])):
+            # Smooth arm pose transitions across chunk boundaries (overlap blending on EEF pos+quat only)
+            n_exec = min(self.execute_steps, chunk_np.shape[0])
+            if (
+                self.prev_chunk_tail is not None
+                and self.chunk_blend_alpha < 1.0
+                and self.prev_chunk_tail.shape[0] > 0
+                and chunk_np.shape[1] >= 14
+            ):
+                n_ov = min(n_exec, self.prev_chunk_tail.shape[0])
+                for i in range(n_ov):
+                    # Ramp weight from chunk_blend_alpha -> 1.0 across overlap
+                    w = self.chunk_blend_alpha + (1.0 - self.chunk_blend_alpha) * (i / max(n_ov, 1))
+                    old_a = self.prev_chunk_tail[i]
+                    new_a = chunk_np[i]
+                    for p_sl in (slice(0, 3), slice(7, 10)):
+                        new_a[p_sl] = w * new_a[p_sl] + (1.0 - w) * old_a[p_sl]
+                    for q_sl in (slice(3, 7), slice(10, 14)):
+                        q_old = old_a[q_sl]
+                        q_new = new_a[q_sl]
+                        if float(np.dot(q_old, q_new)) < 0.0:
+                            q_old = -q_old
+                        q_mix = w * q_new + (1.0 - w) * q_old
+                        norm = float(np.linalg.norm(q_mix))
+                        if norm > 1e-6:
+                            new_a[q_sl] = q_mix / norm
+            self.prev_chunk_tail = chunk_np[n_exec:].copy() if n_exec < chunk_np.shape[0] else None
+            for i in range(n_exec):
                 self.action_queue.append(chunk_np[i])
             self.num_queries += 1
 
         action = self.action_queue.popleft().copy()
         if self.base_deadzone > 0.0 and action.shape[0] >= 20:
-            base_cmd = np.where(np.abs(action[16:20]) < self.base_deadzone, 0.0, action[16:20])
+            raw_base = action[16:20]
+            max_abs = float(np.max(np.abs(raw_base)))
+            if max_abs < 0.15:
+                self.base_quiet_steps += 1
+                if self.base_quiet_steps >= 12:
+                    self.base_parked = True
+            elif max_abs >= self.base_unpark_thresh:
+                self.base_quiet_steps = 0
+                self.base_parked = False
+
+            dz = self.base_park_deadzone if self.base_parked else self.base_deadzone
+            base_cmd = np.where(np.abs(raw_base) < dz, 0.0, raw_base)
+            # Decode 4-wheel omni command into body [vx, vy, wz] and clamp runaway reverse (vx < 0)
+            if self.max_reverse_vx >= 0.0:
+                w1, w2, w3, w4 = base_cmd
+                vx = 0.25 * (w1 + w2 + w3 + w4)
+                vy = 0.25 * (-w1 + w2 + w3 - w4)
+                wz = 0.25 * (-w1 + w2 - w3 + w4)
+                if vx < -self.max_reverse_vx:
+                    vx = -self.max_reverse_vx
+                    base_cmd = np.array(
+                        [vx - vy - wz, vx + vy + wz, vx + vy - wz, vx - vy + wz],
+                        dtype=np.float32,
+                    )
             self.prev_base = self.base_alpha * base_cmd + (1.0 - self.base_alpha) * self.prev_base
             self.prev_base = np.where(
-                np.abs(self.prev_base) < self.base_deadzone * 0.5, 0.0, self.prev_base
+                np.abs(self.prev_base) < dz * 0.5, 0.0, self.prev_base
             )
             action[16:20] = self.prev_base
         self.step_idx += 1

@@ -1,0 +1,13 @@
+**
+!robofinals/
+!robofinals/__init__.py
+!robofinals/distributed/
+!robofinals/distributed/__init__.py
+!robofinals/distributed/chamber_schema.py
+!robofinals/distributed/grpc_policy.py
+!robofinals/distributed/policy_v1_pb2.py
+!model_pi05_bagel.py
+!policy_entrypoint.py
+!checkpoints/
+!checkpoints/best_val.pt
+!Dockerfile
