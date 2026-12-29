@@ -104,6 +104,16 @@ class FearMambaSubmissionPolicy:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         self.cfg = ckpt["config"]
+        # All 211 action_expert tensors are already stored inside best_val.pt ema_state_dict;
+        # skip loading 14 GB base lerobot/pi05_base weights only to overwrite them.
+        self.cfg["model"]["load_pretrained_pi05"] = False
+        # Use bundled offline local backbone directories inside the Docker container when present
+        local_dino = os.environ.get("FEAR_MAMBA_VISION_DIR", "/app/models/dinov2_giant")
+        local_bagel = os.environ.get("FEAR_MAMBA_BAGEL_DIR", "/app/models/bagel_und")
+        if os.path.isdir(local_dino):
+            self.cfg["model"]["vision_model_id"] = local_dino
+        if os.path.isdir(local_bagel):
+            self.cfg["model"]["bagel_model_id"] = local_bagel
         mcfg = self.cfg["model"]
 
         self.state_dim = int(mcfg["state_dim"])

@@ -8,6 +8,9 @@ checkpoints/
 *.pth
 *.safetensors
 *.mp4
+*.tar
+submission/models/
+submission/checkpoints/
 wandb/
 eval_grpc_logs/
 eval_results/

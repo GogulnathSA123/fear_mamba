@@ -10,4 +10,6 @@
 !policy_entrypoint.py
 !checkpoints/
 !checkpoints/best_val.pt
+!models/
+!models/**
 !Dockerfile

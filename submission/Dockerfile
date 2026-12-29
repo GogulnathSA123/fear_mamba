@@ -2,9 +2,12 @@ FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    HF_HOME=/app/hf_cache \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-    FEAR_MAMBA_CHECKPOINT=/app/checkpoints/best_val.pt
+    FEAR_MAMBA_CHECKPOINT=/app/checkpoints/best_val.pt \
+    FEAR_MAMBA_VISION_DIR=/app/models/dinov2_giant \
+    FEAR_MAMBA_BAGEL_DIR=/app/models/bagel_und
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 python3.11-venv python3-pip ca-certificates \
@@ -36,14 +39,7 @@ COPY robofinals/distributed/policy_v1_pb2.py /app/robofinals/distributed/policy_
 COPY model_pi05_bagel.py /app/model_pi05_bagel.py
 COPY policy_entrypoint.py /app/policy_entrypoint.py
 COPY checkpoints/best_val.pt /app/checkpoints/best_val.pt
-
-# Pre-download HuggingFace backbones into the image so runtime requires zero internet access
-RUN python -c "from huggingface_hub import snapshot_download, hf_hub_download; \
-    snapshot_download('facebook/dinov2-with-registers-giant'); \
-    snapshot_download('ByteDance-Seed/BAGEL-7B-MoT'); \
-    hf_hub_download('lerobot/pi05_base', 'model.safetensors')"
-
-ENV HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1
+COPY models/dinov2_giant /app/models/dinov2_giant
+COPY models/bagel_und /app/models/bagel_und
 
 ENTRYPOINT ["python", "-u", "/app/policy_entrypoint.py"]
