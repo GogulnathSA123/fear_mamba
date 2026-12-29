@@ -183,7 +183,9 @@ class ECM2027AllEpisodesDataset(Dataset):
         self.max_open_files = max_open_files
 
         self.resize = T.Resize((image_size, image_size), antialias=True)
-        self.img_aug = (
+        # Keep geometric RandomResizedCrop ONLY on the head camera; preserve exact pixel-to-finger
+        # alignment on wrist cameras (ColorJitter only) for millimeter handle-grasp precision.
+        self.head_img_aug = (
             T.Compose(
                 [
                     T.RandomResizedCrop(
@@ -193,6 +195,16 @@ class ECM2027AllEpisodesDataset(Dataset):
                         antialias=True,
                     ),
                     T.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.02),
+                ]
+            )
+            if augment
+            else None
+        )
+        self.wrist_img_aug = (
+            T.Compose(
+                [
+                    T.Resize((image_size, image_size), antialias=True),
+                    T.ColorJitter(brightness=0.12, contrast=0.12, saturation=0.12, hue=0.015),
                 ]
             )
             if augment
@@ -239,8 +251,10 @@ class ECM2027AllEpisodesDataset(Dataset):
         for cam in self.cameras:
             raw = np.asarray(obs[cam][t], dtype=np.uint8)
             img = torch.from_numpy(raw).permute(2, 0, 1).float() / 255.0
-            if self.img_aug is not None:
-                img = self.img_aug(img)
+            is_wrist = ("hand" in cam) or ("wrist" in cam)
+            aug_fn = self.wrist_img_aug if is_wrist else self.head_img_aug
+            if aug_fn is not None:
+                img = aug_fn(img)
             else:
                 img = self.resize(img)
             imgs.append(img.clamp(0.0, 1.0))

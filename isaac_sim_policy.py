@@ -12,9 +12,9 @@ import torch
 import torch.nn.functional as F
 import torchvision.transforms as T
 
-ECM_TRACK_REPO = Path("/mnt/B01819AF18197596/ecm2027_sim_track")
-if ECM_TRACK_REPO.exists() and str(ECM_TRACK_REPO) not in sys.path:
-    sys.path.insert(0, str(ECM_TRACK_REPO))
+for _cand in (Path("/home/zozo/ecm2027_sim_track"), Path("/mnt/B01819AF18197596/ecm2027_sim_track")):
+    if _cand.exists() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
 
 try:
     from policy.base import BasePolicy
@@ -50,6 +50,9 @@ class FearMambaIsaacSimPolicy(BasePolicy):
         self.chunk_size = int(mcfg["chunk_size"])
         self.execute_steps = int(usr_args.get("execute_steps") or mcfg.get("execute_steps", 8))
         self.num_flow_steps = int(usr_args.get("num_flow_steps") or mcfg.get("num_flow_steps", 10))
+        self.num_samples = int(usr_args.get("num_samples", 1 if mock_backbones else 4))
+        self.base_deadzone = float(usr_args.get("base_deadzone", 0.08))
+        self.base_alpha = float(usr_args.get("base_alpha", 0.25))
         self.image_size = int(self.cfg["dataset"]["image_size"])
         self.resize = T.Resize((self.image_size, self.image_size), antialias=True)
 
@@ -93,6 +96,7 @@ class FearMambaIsaacSimPolicy(BasePolicy):
         self.action_queue: Deque[np.ndarray] = deque()
         self.step_idx = 0
         self.num_queries = 0
+        self.prev_base = np.zeros(4, dtype=np.float32)
 
     def _extract_images(self, policy_obs: Dict[str, Any]) -> torch.Tensor:
         head_cam = left_wrist = right_wrist = None
@@ -140,20 +144,57 @@ class FearMambaIsaacSimPolicy(BasePolicy):
         if obs is None:
             return np.zeros(self.action_dim, dtype=np.float32)
 
-        # Standard pi0 / pi0.5 receding-horizon chunk queue (no temporal ensembling, no sticky gripper)
+        # Standard pi0 / pi0.5 receding-horizon chunk queue with optional multi-sample ensemble
+        # (majority-close gripper voting + quaternion hemisphere alignment) & base smoothing
         if not self.action_queue:
             policy_obs = obs.get("policy", obs)
             images = self._extract_images(policy_obs)
             state = self._extract_state(policy_obs)
             use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                chunk = self.model.sample_actions(images, state, num_steps=self.num_flow_steps)
+                if self.num_samples > 1:
+                    m = self.model
+                    state_norm = (state - m.state_mean) / torch.clamp(m.state_std, min=1e-5)
+                    ctx = m.encode_context(images, state_norm)
+                    k = self.num_samples
+                    ctx_k = ctx.expand(k, -1, -1).contiguous()
+                    st_k = state_norm.expand(k, -1).contiguous()
+                    act_norm_k = m.action_expert.sample_euler(ctx_k, st_k, num_steps=self.num_flow_steps)
+                    actions_k = act_norm_k.float() * m.action_std + m.action_mean  # [K, H, 20]
+
+                    for sl in (slice(3, 7), slice(10, 14)):
+                        q = actions_k[..., sl]
+                        q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-6)
+                        dots = (q * q[0:1]).sum(dim=-1, keepdim=True)
+                        actions_k[..., sl] = torch.where(dots < 0, -q, q)
+
+                    chunk = actions_k.mean(dim=0, keepdim=True)
+                    # Majority-close voting for binary grippers [14:16] so close (<0) never averages to 0
+                    grips_k = actions_k[..., 14:16]
+                    close_votes = (grips_k < 0.0).float().mean(dim=0, keepdim=True)
+                    chunk[..., 14:16] = torch.where(
+                        close_votes >= 0.5,
+                        grips_k.min(dim=0, keepdim=True).values,
+                        grips_k.max(dim=0, keepdim=True).values,
+                    )
+                    for sl in (slice(3, 7), slice(10, 14)):
+                        q = chunk[..., sl]
+                        chunk[..., sl] = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-6)
+                else:
+                    chunk = self.model.sample_actions(images, state, num_steps=self.num_flow_steps)
             chunk_np = chunk.squeeze(0).detach().cpu().numpy().astype(np.float32)
             for i in range(min(self.execute_steps, chunk_np.shape[0])):
                 self.action_queue.append(chunk_np[i])
             self.num_queries += 1
 
-        action = self.action_queue.popleft()
+        action = self.action_queue.popleft().copy()
+        if self.base_deadzone > 0.0 and action.shape[0] >= 20:
+            base_cmd = np.where(np.abs(action[16:20]) < self.base_deadzone, 0.0, action[16:20])
+            self.prev_base = self.base_alpha * base_cmd + (1.0 - self.base_alpha) * self.prev_base
+            self.prev_base = np.where(
+                np.abs(self.prev_base) < self.base_deadzone * 0.5, 0.0, self.prev_base
+            )
+            action[16:20] = self.prev_base
         self.step_idx += 1
         return action.astype(np.float32)
 
