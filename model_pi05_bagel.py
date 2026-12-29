@@ -46,7 +46,7 @@ class AdaptiveRMSNorm(nn.Module):
         # cond: [B, cond_dim]
         x_f = x.float()
         normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        scale, shift = self.cond_proj(cond.float()).chunk(2, dim=-1)
+        scale, shift = self.cond_proj(cond.to(self.cond_proj.weight.dtype)).float().chunk(2, dim=-1)
         out = normed * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
         return out.to(dtype=x.dtype)
 
@@ -904,13 +904,14 @@ class Pi05PretrainedFlowExpert(nn.Module):
         tau: torch.Tensor,
     ) -> torch.Tensor:
         """Predict conditional flow velocity v_theta(A_tau, o_t, tau) of shape [B, chunk_size, action_dim]."""
-        time_emb = _sinusoidal_timestep_embed(tau, self.hidden_size).to(dtype=noisy_actions.dtype)
+        w_dtype = self.state_in_proj.weight.dtype
+        time_emb = _sinusoidal_timestep_embed(tau, self.hidden_size).to(dtype=w_dtype)
         time_cond = self.time_mlp(time_emb)
 
-        st_tok = self.state_in_proj(state_norm).unsqueeze(1)
-        act_tok = self.action_in_proj(noisy_actions) + self.action_pos_embed.to(noisy_actions.dtype)
+        st_tok = self.state_in_proj(state_norm.to(dtype=w_dtype)).unsqueeze(1)
+        act_tok = self.action_in_proj(noisy_actions.to(dtype=w_dtype)) + self.action_pos_embed.to(dtype=w_dtype)
 
-        seq = torch.cat([context_tokens, st_tok, act_tok], dim=1)
+        seq = torch.cat([context_tokens.to(dtype=w_dtype), st_tok, act_tok], dim=1)
         for layer in self.layers:
             if self.use_grad_checkpoint and self.training:
                 seq = checkpoint(layer, seq, time_cond, use_reentrant=False)
@@ -1052,8 +1053,11 @@ class FearMambaPolicy(nn.Module):
         self.action_std.copy_(stats["action_std"].to(self.action_std.device))
 
     def encode_context(self, images: torch.Tensor, state_norm: torch.Tensor) -> torch.Tensor:
-        vis_tokens = self.vision(images)  # [B, 588, 1280] (no pooling!)
-        hl_tokens = self.hl_to_expert(self.high_level(vis_tokens.to(state_norm.dtype), state_norm))
+        vis_tokens = self.vision(images)  # [B, 3*patches_per_cam, D_vis] (no pooling!)
+        hl_dtype = self.high_level.cam_embed.dtype
+        hl_tokens = self.hl_to_expert(
+            self.high_level(vis_tokens.to(dtype=hl_dtype), state_norm.to(dtype=hl_dtype))
+        )
         wm_tokens = self.world_model(images)
         if wm_tokens is not None:
             return torch.cat([hl_tokens, wm_tokens.to(hl_tokens.dtype)], dim=1)
