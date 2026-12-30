@@ -149,9 +149,14 @@ def render_eval_frame(
         (80, 240, 130),
         2,
     )
+    base_str = (
+        f"vx={action[16]:.2f}, vy={action[17]:.2f}, wz={action[18]:.2f}"
+        if len(action) == 19
+        else ", ".join(f"{x:.2f}" for x in action[16:])
+    )
     cv2.putText(
         hud,
-        f"Grippers: [{g_str}] | Base: [{action[16]:.2f}, {action[17]:.2f}, {action[18]:.2f}, {action[19]:.2f}]",
+        f"Grippers: [{g_str}] | Base: [{base_str}]",
         (10, 47),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,

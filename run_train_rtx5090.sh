@@ -18,7 +18,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
 # Paths & logging
-SAVE_DIR="${SAVE_DIR:-$SCRIPT_DIR/checkpoints}"
+SAVE_DIR="${SAVE_DIR:-$SCRIPT_DIR/checkpoints_v2}"
 LOG_DIR="${LOG_DIR:-$SAVE_DIR/logs}"
 mkdir -p "$SAVE_DIR" "$LOG_DIR"
 LOG_FILE="$LOG_DIR/train_${TIMESTAMP}.log"
@@ -26,13 +26,14 @@ LOG_FILE="$LOG_DIR/train_${TIMESTAMP}.log"
 # Weights & Biases defaults
 export WANDB_PROJECT="${WANDB_PROJECT:-ecm_2027world}"
 export WANDB_MODE="${WANDB_MODE:-online}"
-export WANDB_RUN_NAME="${WANDB_RUN_NAME:-fear_mamba_${TIMESTAMP}}"
+export WANDB_RUN_NAME="${WANDB_RUN_NAME:-fear_mamba_v2_${TIMESTAMP}}"
 if [ -n "${WANDB_ENTITY:-}" ]; then
   export WANDB_ENTITY
 fi
 
 # Hugging Face Hub checkpoint push defaults (every checkpoint pushed live + full log at exit)
 export HF_REPO_ID="${HF_REPO_ID:-Gogul99/ecm_2027world}"
+export HF_SUBDIR="${HF_SUBDIR:-checkpoints_v2}"
 export HF_PRIVATE="${HF_PRIVATE:-0}"
 export HF_PUSH="${HF_PUSH:-1}"
 
@@ -52,11 +53,11 @@ upload_final_logs() {
   local exit_code=$?
   if [ "$HF_PUSH" != "0" ] && [ -n "$HF_REPO_ID" ]; then
     echo "[run_train_rtx5090] Uploading final training log to Hugging Face ($HF_REPO_ID)..." | tee -a "$LOG_FILE"
-    "$PYTHON_BIN" - "$HF_REPO_ID" "$HF_PRIVATE" "$LOG_FILE" "$SAVE_DIR/train_metrics.csv" <<'PYEOF' || true
+    "$PYTHON_BIN" - "$HF_REPO_ID" "$HF_PRIVATE" "$LOG_FILE" "$SAVE_DIR/train_metrics.csv" "$HF_SUBDIR" <<'PYEOF' || true
 import os, sys
 from pathlib import Path
 
-repo_id, private_flag, log_file, csv_file = sys.argv[1:5]
+repo_id, private_flag, log_file, csv_file, hf_subdir = sys.argv[1:6]
 private = private_flag.lower() not in ("0", "false", "no")
 try:
     from huggingface_hub import HfApi
@@ -65,7 +66,7 @@ try:
     api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
     for local_str, remote_path in [
         (log_file, f"logs/{Path(log_file).name}"),
-        (csv_file, "checkpoints/train_metrics.csv"),
+        (csv_file, f"{hf_subdir}/train_metrics.csv"),
     ]:
         p = Path(local_str)
         if p.exists():
@@ -109,6 +110,7 @@ EXTRA_FLAGS=(
   --wandb-mode "$WANDB_MODE"
   --wandb-run-name "$WANDB_RUN_NAME"
   --hf-repo-id "$HF_REPO_ID"
+  --hf-subdir "$HF_SUBDIR"
 )
 if [ -n "${WANDB_ENTITY:-}" ]; then
   EXTRA_FLAGS+=(--wandb-entity "$WANDB_ENTITY")

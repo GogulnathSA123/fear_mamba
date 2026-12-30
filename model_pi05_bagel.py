@@ -1,8 +1,16 @@
-"""fear_mamba core architecture:
-1. Pretrained DINOv3 ViT-H+/16 (840M, frozen, NO spatial pooling -> 588 x 1280 tokens)
-2. Pure-PyTorch Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention High-Level Policy (trained from scratch)
-3. Pretrained BAGEL-7B-MoT World Model (4-bit NF4 + LoRA)
-4. Pretrained lerobot/pi05_base Gemma Flow-Matching Action Expert (10-step Euler ODE)
+"""fear_mamba v2 core architecture:
+1. Pretrained Frozen DINOv2-Giant w/ Registers (NO spatial pooling on current frame -> 3x256=768 tokens;
+   plus cached/pooled 4x4=16 temporal visual memory tokens per past head frame [t-24, t-16, t-8]).
+2. Pure-PyTorch Temporal+Spatial Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention High-Level Policy
+   scanning chronologically from [t-24, t-16, t-8] -> [t] across visual + clean 89-D proprioceptive state.
+3. Optional Pretrained BAGEL-7B-MoT World Model (disabled in v2 for 3x faster training & 3.5 GB eval VRAM).
+4. Fixed Pretrained lerobot/pi05_base Gemma Flow-Matching Action Expert:
+   - Proper 1D RoPE (Rotary Position Embeddings) matching pretrained Gemma attention projections
+   - Strict block-causal prefix attention mask (noisy actions NEVER corrupt context or state tokens)
+   - Continuous sign-invariant 6D rotations (eliminates 100%-episode quaternion q <-> -q flips)
+   - Native 19-D actions ([left_xyz, left_quat, right_xyz, right_quat, grippers, vx, vy, wz])
+   - Un-normalized binary grippers in [-1, +1] + dedicated class-balanced BCE gripper classification head
+   - Clamped/clipped state normalization (state_std >= 0.02, state_norm in [-5, 5])
 """
 
 from __future__ import annotations
@@ -18,6 +26,139 @@ from torch.utils.checkpoint import checkpoint
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+
+FLOW_ACTION_DIM = 23  # L_xyz(3), L_rot6d(6), R_xyz(3), R_rot6d(6), grip(2), base_vx_vy_wz(3)
+NATIVE_ACTION_DIM = 19  # L_xyz(3), L_quat(4), R_xyz(3), R_quat(4), grip(2), base_vx_vy_wz(3)
+
+
+# ==============================================================================
+# Continuous 6D Rotation <-> Unit Quaternion (xyzw) Utilities
+# ==============================================================================
+
+
+def quat_xyzw_to_rot6d(q: torch.Tensor) -> torch.Tensor:
+    """Convert unit quaternion (x, y, z, w) -> sign-invariant continuous 6D rotation [..., 6]."""
+    q = q.float()
+    q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-8)
+    x, y, z, w = q.unbind(-1)
+    r00 = 1.0 - 2.0 * (y * y + z * z)
+    r01 = 2.0 * (x * y - z * w)
+    r10 = 2.0 * (x * y + z * w)
+    r11 = 1.0 - 2.0 * (x * x + z * z)
+    r20 = 2.0 * (x * z - y * w)
+    r21 = 2.0 * (y * z + x * w)
+    return torch.stack([r00, r10, r20, r01, r11, r21], dim=-1)
+
+
+def rot6d_to_quat_xyzw(d6: torch.Tensor) -> torch.Tensor:
+    """Convert 6D rotation -> orthonormal 3x3 matrix (Gram-Schmidt) -> canonical unit quaternion (x,y,z,w)."""
+    d6 = d6.float()
+    c1 = d6[..., 0:3]
+    c1 = c1 / torch.linalg.norm(c1, dim=-1, keepdim=True).clamp(min=1e-8)
+    c2 = d6[..., 3:6]
+    c2 = c2 - (c1 * c2).sum(dim=-1, keepdim=True) * c1
+    c2 = c2 / torch.linalg.norm(c2, dim=-1, keepdim=True).clamp(min=1e-8)
+    c3 = torch.cross(c1, c2, dim=-1)
+    r = torch.stack([c1, c2, c3], dim=-1)  # [..., 3, 3]
+
+    # Shepperd's method for numerically stable rotation matrix -> xyzw quaternion
+    trace = r[..., 0, 0] + r[..., 1, 1] + r[..., 2, 2]
+
+    s0 = torch.sqrt((trace + 1.0).clamp(min=1e-8)) * 2.0
+    q0 = torch.stack(
+        [
+            (r[..., 2, 1] - r[..., 1, 2]) / s0,
+            (r[..., 0, 2] - r[..., 2, 0]) / s0,
+            (r[..., 1, 0] - r[..., 0, 1]) / s0,
+            0.25 * s0,
+        ],
+        dim=-1,
+    )
+    s1 = torch.sqrt((1.0 + r[..., 0, 0] - r[..., 1, 1] - r[..., 2, 2]).clamp(min=1e-8)) * 2.0
+    q1 = torch.stack(
+        [
+            0.25 * s1,
+            (r[..., 0, 1] + r[..., 1, 0]) / s1,
+            (r[..., 0, 2] + r[..., 2, 0]) / s1,
+            (r[..., 2, 1] - r[..., 1, 2]) / s1,
+        ],
+        dim=-1,
+    )
+    s2 = torch.sqrt((1.0 + r[..., 1, 1] - r[..., 0, 0] - r[..., 2, 2]).clamp(min=1e-8)) * 2.0
+    q2 = torch.stack(
+        [
+            (r[..., 0, 1] + r[..., 1, 0]) / s2,
+            0.25 * s2,
+            (r[..., 1, 2] + r[..., 2, 1]) / s2,
+            (r[..., 0, 2] - r[..., 2, 0]) / s2,
+        ],
+        dim=-1,
+    )
+    s3 = torch.sqrt((1.0 + r[..., 2, 2] - r[..., 0, 0] - r[..., 1, 1]).clamp(min=1e-8)) * 2.0
+    q3 = torch.stack(
+        [
+            (r[..., 0, 2] + r[..., 2, 0]) / s3,
+            (r[..., 1, 2] + r[..., 2, 1]) / s3,
+            0.25 * s3,
+            (r[..., 1, 0] - r[..., 0, 1]) / s3,
+        ],
+        dim=-1,
+    )
+
+    c_t = trace > 0.0
+    c_x = (~c_t) & (r[..., 0, 0] > r[..., 1, 1]) & (r[..., 0, 0] > r[..., 2, 2])
+    c_y = (~c_t) & (~c_x) & (r[..., 1, 1] > r[..., 2, 2])
+    q = torch.where(
+        c_t.unsqueeze(-1),
+        q0,
+        torch.where(c_x.unsqueeze(-1), q1, torch.where(c_y.unsqueeze(-1), q2, q3)),
+    )
+    q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-8)
+    sign = torch.where(q[..., 3:4] < 0.0, -torch.ones_like(q[..., 3:4]), torch.ones_like(q[..., 3:4]))
+    return q * sign
+
+
+def actions_19d_to_flow23d(a19: torch.Tensor) -> torch.Tensor:
+    """Native 19-D actions -> 23-D continuous flow space (sign-free 6D rot + un-normalized grippers)."""
+    l_xyz = a19[..., 0:3].float()
+    l_r6 = quat_xyzw_to_rot6d(a19[..., 3:7])
+    r_xyz = a19[..., 7:10].float()
+    r_r6 = quat_xyzw_to_rot6d(a19[..., 10:14])
+    grip = a19[..., 14:16].float().clamp(-1.0, 1.0)
+    base = a19[..., 16:19].float()
+    return torch.cat([l_xyz, l_r6, r_xyz, r_r6, grip, base], dim=-1)
+
+
+def flow23d_to_actions_19d(
+    a23: torch.Tensor,
+    grip_close_probs: Optional[torch.Tensor] = None,
+    grip_thresh: float = 0.5,
+) -> torch.Tensor:
+    """23-D continuous flow space -> native 19-D simulator actions."""
+    a23 = a23.float()
+    l_xyz = a23[..., 0:3]
+    l_q = rot6d_to_quat_xyzw(a23[..., 3:9])
+    r_xyz = a23[..., 9:12]
+    r_q = rot6d_to_quat_xyzw(a23[..., 12:18])
+    if grip_close_probs is not None:
+        grip = torch.where(
+            grip_close_probs.float() >= grip_thresh,
+            torch.full_like(a23[..., 18:20], -1.0),
+            torch.full_like(a23[..., 18:20], 1.0),
+        )
+    else:
+        grip = torch.where(
+            a23[..., 18:20] < 0.0,
+            torch.full_like(a23[..., 18:20], -1.0),
+            torch.full_like(a23[..., 18:20], 1.0),
+        )
+    base = a23[..., 20:23]
+    return torch.cat([l_xyz, l_q, r_xyz, r_q, grip, base], dim=-1)
+
+
+# ==============================================================================
+# Normalization & Rotary Position Embedding (RoPE) Primitives
+# ==============================================================================
 
 
 class RMSNorm(nn.Module):
@@ -43,7 +184,6 @@ class AdaptiveRMSNorm(nn.Module):
         nn.init.zeros_(self.cond_proj.bias)
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        # cond: [B, cond_dim]
         x_f = x.float()
         normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         scale, shift = self.cond_proj(cond.to(self.cond_proj.weight.dtype)).float().chunk(2, dim=-1)
@@ -51,19 +191,47 @@ class AdaptiveRMSNorm(nn.Module):
         return out.to(dtype=x.dtype)
 
 
+def _compute_rope_cos_sin(
+    seq_len: int,
+    head_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    base: float = 10000.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute standard 1D RoPE cos/sin caches of shape [1, 1, seq_len, head_dim]."""
+    half = head_dim // 2
+    inv_freq = 1.0 / (base ** (torch.arange(0, half, device=device, dtype=torch.float32) / float(half)))
+    positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+    freqs = torch.outer(positions, inv_freq)  # [L, head_dim/2]
+    emb = torch.cat([freqs, freqs], dim=-1)  # [L, head_dim]
+    cos = emb.cos().to(dtype=dtype).unsqueeze(0).unsqueeze(0)
+    sin = emb.sin().to(dtype=dtype).unsqueeze(0).unsqueeze(0)
+    return cos, sin
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary position embedding to tensor x of shape [B, H, L, D]."""
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    rotated = torch.cat([-x2, x1], dim=-1)
+    return (x * cos) + (rotated * sin)
+
+
 # ==============================================================================
-# 1. Pretrained DINOv3 ViT-H+/16 (NO spatial pooling)
+# 1. Pretrained Vision Backbone (DINOv2-Giant w/ Registers, Unpooled + Temporal Pool)
 # ==============================================================================
 
 
 class DINOv3NoPoolBackbone(nn.Module):
-    """Frozen pretrained DINOv3 ViT-H+/16 returning ALL unpooled patch tokens [B, 3*196, 1280]."""
+    """Frozen pretrained DINOv2/v3 backbone returning unpooled patch tokens + pooled temporal head tokens."""
 
     def __init__(
         self,
-        model_id: str = "facebook/dinov3-vith16plus-pretrain-lvd1689m",
-        embed_dim: int = 1280,
-        patches_per_cam: int = 196,
+        model_id: str = "facebook/dinov2-with-registers-giant",
+        embed_dim: int = 1536,
+        patches_per_cam: int = 256,
+        hist_pool_grid: int = 4,
         freeze: bool = True,
         mock: bool = False,
     ) -> None:
@@ -71,6 +239,7 @@ class DINOv3NoPoolBackbone(nn.Module):
         self.model_id = model_id
         self.embed_dim = embed_dim
         self.patches_per_cam = patches_per_cam
+        self.hist_pool_grid = int(hist_pool_grid)
         self.freeze = freeze
         self.mock = mock
 
@@ -105,33 +274,53 @@ class DINOv3NoPoolBackbone(nn.Module):
             self.backbone.eval()
         return self
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
-        """Args: images [B, C_cams, 3, 224, 224] in [0, 1]. Returns [B, C_cams*196, 1280]."""
-        bsz, n_cams, c, h, w = images.shape
-        x = images.reshape(bsz * n_cams, c, h, w)
-        x = (x - self.mean.to(x.dtype)) / self.std.to(x.dtype)
-
+    def encode_images_raw(self, flat_images: torch.Tensor) -> torch.Tensor:
+        """Encode [N, 3, 224, 224] images in [0, 1] -> [N, patches_per_cam, embed_dim]."""
+        x = (flat_images - self.mean.to(flat_images.dtype)) / self.std.to(flat_images.dtype)
         if self.mock:
             with torch.set_grad_enabled(not self.freeze):
-                feat = self.backbone(x)  # [B*C, D, 14, 14]
-            tokens = feat.flatten(2).transpose(1, 2)  # [B*C, 196, D]
-        else:
-            bb_dtype = next(self.backbone.parameters()).dtype
-            with torch.set_grad_enabled(not self.freeze):
-                out = self.backbone(pixel_values=x.to(dtype=bb_dtype))
-            hidden = out.last_hidden_state  # [B*C, 1 + num_reg + 196, D]
-            skip = 1 + self.num_register_tokens
-            if hidden.shape[1] >= skip + self.patches_per_cam:
-                tokens = hidden[:, skip : skip + self.patches_per_cam, :]
-            else:
-                tokens = hidden[:, -self.patches_per_cam :, :]
+                feat = self.backbone(x)
+            return feat.flatten(2).transpose(1, 2)
+        bb_dtype = next(self.backbone.parameters()).dtype
+        with torch.set_grad_enabled(not self.freeze):
+            out = self.backbone(pixel_values=x.to(dtype=bb_dtype))
+        hidden = out.last_hidden_state
+        skip = 1 + self.num_register_tokens
+        if hidden.shape[1] >= skip + self.patches_per_cam:
+            return hidden[:, skip : skip + self.patches_per_cam, :]
+        return hidden[:, -self.patches_per_cam :, :]
 
+    def pool_spatial_tokens(self, patch_tokens: torch.Tensor) -> torch.Tensor:
+        """Pool [..., patches_per_cam, D] -> [..., hist_pool_grid^2, D] for compact temporal memory."""
+        orig_shape = patch_tokens.shape[:-2]
+        n_patches, d = patch_tokens.shape[-2], patch_tokens.shape[-1]
+        g_in = int(round(math.sqrt(n_patches)))
+        x = patch_tokens.reshape(-1, g_in, g_in, d).permute(0, 3, 1, 2)
+        pooled = F.adaptive_avg_pool2d(x, (self.hist_pool_grid, self.hist_pool_grid))
+        pooled = pooled.flatten(2).transpose(1, 2)  # [N, G^2, D]
+        return pooled.reshape(*orig_shape, self.hist_pool_grid * self.hist_pool_grid, d)
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        """Args: images [B, C_cams, 3, 224, 224] in [0, 1]. Returns [B, C_cams*patches_per_cam, D]."""
+        bsz, n_cams, c, h, w = images.shape
+        tokens = self.encode_images_raw(images.reshape(bsz * n_cams, c, h, w))
         return tokens.reshape(bsz, n_cams * tokens.shape[1], self.embed_dim)
+
+    def encode_history_pooled(self, hist_head_images: torch.Tensor) -> torch.Tensor:
+        """Args: hist_head_images [B, T_past, 3, 224, 224]. Returns [B, T_past, G^2, D]."""
+        bsz, t_past, c, h, w = hist_head_images.shape
+        if t_past == 0:
+            return torch.empty(
+                (bsz, 0, self.hist_pool_grid * self.hist_pool_grid, self.embed_dim),
+                device=hist_head_images.device,
+                dtype=next(self.backbone.parameters()).dtype if not self.mock else hist_head_images.dtype,
+            )
+        tokens = self.encode_images_raw(hist_head_images.reshape(bsz * t_past, c, h, w))
+        return self.pool_spatial_tokens(tokens.reshape(bsz, t_past, self.patches_per_cam, self.embed_dim))
 
 
 # ==============================================================================
-# 2. Pure-PyTorch Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention
-#    Zero custom CUDA C++ extensions (works natively on RTX 5090 sm_120 & RTX 3060)
+# 2. Pure-PyTorch Temporal+Spatial Hybrid Mamba-2 (SSD) + Native SDPA Attention
 # ==============================================================================
 
 
@@ -170,7 +359,6 @@ class PurePyTorchMamba2Block(nn.Module):
         self.chunk_size = chunk_size
 
         self.norm = RMSNorm(d_model)
-        # Project to [z (d_inner), x (d_inner), B (d_state), C (d_state), dt (nheads)]
         d_in_proj = 2 * self.d_inner + 2 * d_state + self.nheads
         self.in_proj = nn.Linear(d_model, d_in_proj, bias=False)
 
@@ -183,7 +371,6 @@ class PurePyTorchMamba2Block(nn.Module):
             padding=d_conv - 1,
         )
 
-        # Mamba-2 scalar-per-head log-decay A, skip connection D, and dt bias
         self.A_log = nn.Parameter(torch.log(torch.arange(1, self.nheads + 1, dtype=torch.float32)))
         self.D = nn.Parameter(torch.ones(self.nheads))
         self.dt_bias = nn.Parameter(torch.zeros(self.nheads))
@@ -199,15 +386,6 @@ class PurePyTorchMamba2Block(nn.Module):
         B: torch.Tensor,
         C: torch.Tensor,
     ) -> torch.Tensor:
-        """Exact Mamba-2 Structured State Space Duality (SSD) in chunked Tensor-Core matmuls.
-
-        Shapes:
-            x:  [B, L, H, P]
-            dt: [B, L, H]
-            A:  [H] (negative)
-            B:  [B, L, N]
-            C:  [B, L, N]
-        """
         bsz, seq_len, nheads, headdim = x.shape
         blk = self.chunk_size
         pad = (blk - (seq_len % blk)) % blk
@@ -218,37 +396,31 @@ class PurePyTorchMamba2Block(nn.Module):
             C = F.pad(C, (0, 0, 0, pad))
 
         n_chunks = x.shape[1] // blk
-        # Compute in float32 for numerical stability of exp(segsum), cast back at output
         x_dt = (x.float() * dt.float().unsqueeze(-1)).view(bsz, n_chunks, blk, nheads, headdim)
         a_dt = (dt.float() * A.float().view(1, 1, nheads)).view(bsz, n_chunks, blk, nheads)
         B_c = B.float().view(bsz, n_chunks, blk, self.d_state)
         C_c = C.float().view(bsz, n_chunks, blk, self.d_state)
 
-        # Permute a_dt to [B, H, C_chunks, blk]
         a_perm = a_dt.permute(0, 3, 1, 2)
         a_cumsum = torch.cumsum(a_perm, dim=-1)
 
-        # 1. Intra-chunk (diagonal blocks): Y_diag = (L * (C B^T)) @ (dt * X)
-        L = torch.exp(_segsum(a_perm).clamp(max=0.0))  # [B, H, C_chunks, blk, blk]
-        CB = torch.einsum("bcln,bcsn->bcls", C_c, B_c)  # [B, C_chunks, blk, blk]
+        L = torch.exp(_segsum(a_perm).clamp(max=0.0))
+        CB = torch.einsum("bcln,bcsn->bcls", C_c, B_c)
         Y_diag = torch.einsum("bhcls,bcls,bcshp->bclhp", L, CB, x_dt)
 
-        # 2. Compute intra-chunk final states
-        decay_to_end = torch.exp((a_cumsum[..., -1:] - a_cumsum).clamp(max=0.0))  # [B, H, C_chunks, blk]
-        states = torch.einsum("bcln,bhcl,bclhp->bchpn", B_c, decay_to_end, x_dt)  # [B, C_chunks, H, P, N]
+        decay_to_end = torch.exp((a_cumsum[..., -1:] - a_cumsum).clamp(max=0.0))
+        states = torch.einsum("bcln,bhcl,bclhp->bchpn", B_c, decay_to_end, x_dt)
 
-        # 3. Inter-chunk recurrence across chunks (typically only ~10 chunks for 589 tokens!)
-        chunk_decay = torch.exp(a_cumsum[..., -1].clamp(max=0.0))  # [B, H, C_chunks]
+        chunk_decay = torch.exp(a_cumsum[..., -1].clamp(max=0.0))
         prev_state = torch.zeros(bsz, nheads, headdim, self.d_state, device=x.device, dtype=torch.float32)
         init_states: List[torch.Tensor] = []
         for c_idx in range(n_chunks):
             init_states.append(prev_state)
             d_c = chunk_decay[:, :, c_idx].unsqueeze(-1).unsqueeze(-1)
             prev_state = prev_state * d_c + states[:, c_idx]
-        chunk_init = torch.stack(init_states, dim=1)  # [B, C_chunks, H, P, N]
+        chunk_init = torch.stack(init_states, dim=1)
 
-        # 4. State-to-output off-diagonal contribution
-        decay_from_start = torch.exp(a_cumsum.clamp(max=0.0))  # [B, H, C_chunks, blk]
+        decay_from_start = torch.exp(a_cumsum.clamp(max=0.0))
         Y_off = torch.einsum("bcln,bchpn,bhcl->bclhp", C_c, chunk_init, decay_from_start)
 
         Y = (Y_diag + Y_off).reshape(bsz, n_chunks * blk, nheads, headdim)
@@ -262,7 +434,6 @@ class PurePyTorchMamba2Block(nn.Module):
         proj = self.in_proj(h)
         z, xBC, dt = torch.split(proj, [self.d_inner, self.conv_dim, self.nheads], dim=-1)
 
-        # Causal depthwise Conv1d + SiLU
         xBC_conv = self.conv1d(xBC.transpose(1, 2))[..., : u.shape[1]].transpose(1, 2)
         xBC_conv = F.silu(xBC_conv)
         x, B, C = torch.split(xBC_conv, [self.d_inner, self.d_state, self.d_state], dim=-1)
@@ -325,7 +496,7 @@ class NativeSDPAAttentionBlock(nn.Module):
 
 
 class PerceiverResampler(nn.Module):
-    """Cross-attention bottleneck mapping 589 encoded tokens -> num_latents tokens for Action Expert."""
+    """Cross-attention bottleneck mapping encoded temporal+spatial tokens -> num_latents tokens."""
 
     def __init__(self, d_model: int = 1024, num_latents: int = 64, num_heads: int = 16) -> None:
         super().__init__()
@@ -353,12 +524,16 @@ class PerceiverResampler(nn.Module):
 
 
 class HybridMamba2AttentionEncoder(nn.Module):
-    """8-layer Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention encoder trained from scratch."""
+    """8-layer Temporal+Spatial Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention encoder.
+
+    Scans chronologically: [t-24 (16 head + 1 state), t-16 (17), t-8 (17), t (768 unpooled 3-cam + 1 state)]
+    so Mamba-2's causal SSM carries true temporal motion & stage progression into frame t.
+    """
 
     def __init__(
         self,
-        vision_embed_dim: int = 1280,
-        state_dim: int = 77,
+        vision_embed_dim: int = 1536,
+        state_dim: int = 89,
         d_model: int = 1024,
         n_layers: int = 8,
         attn_layer_indices: Tuple[int, ...] = (3, 7),
@@ -369,7 +544,9 @@ class HybridMamba2AttentionEncoder(nn.Module):
         mamba_chunk_size: int = 64,
         attn_num_heads: int = 16,
         num_cameras: int = 3,
-        patches_per_cam: int = 196,
+        patches_per_cam: int = 256,
+        history_steps: int = 4,
+        hist_pool_tokens: int = 16,
         num_latents: int = 64,
         dropout: float = 0.05,
         use_grad_checkpoint: bool = False,
@@ -377,10 +554,15 @@ class HybridMamba2AttentionEncoder(nn.Module):
         super().__init__()
         self.num_cameras = num_cameras
         self.patches_per_cam = patches_per_cam
+        self.history_steps = max(1, int(history_steps))
+        self.hist_pool_tokens = int(hist_pool_tokens)
         self.use_grad_checkpoint = use_grad_checkpoint
 
         self.cam_embed = nn.Parameter(torch.randn(1, num_cameras, 1, d_model) * 0.02)
         self.patch_pos_embed = nn.Parameter(torch.randn(1, 1, patches_per_cam, d_model) * 0.02)
+        self.hist_patch_pos_embed = nn.Parameter(torch.randn(1, 1, hist_pool_tokens, d_model) * 0.02)
+        self.time_embed = nn.Parameter(torch.randn(1, self.history_steps, 1, d_model) * 0.02)
+
         self.vis_proj = nn.Sequential(
             nn.LayerNorm(vision_embed_dim),
             nn.Linear(vision_embed_dim, d_model),
@@ -418,16 +600,57 @@ class HybridMamba2AttentionEncoder(nn.Module):
         self.final_norm = RMSNorm(d_model)
         self.resampler = PerceiverResampler(d_model=d_model, num_latents=num_latents, num_heads=attn_num_heads)
 
-    def forward(self, vis_tokens: torch.Tensor, state_norm: torch.Tensor) -> torch.Tensor:
-        """Args: vis_tokens [B, 588, 1280], state_norm [B, 77]. Returns [B, num_latents, d_model]."""
+    def forward(
+        self,
+        vis_tokens: torch.Tensor,
+        state_seq_norm: torch.Tensor,
+        hist_head_tokens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Args:
+            vis_tokens: [B, 3*patches_per_cam, D_vis] (current frame t)
+            state_seq_norm: [B, T, state_dim] (chronological [t-24, t-16, t-8, t]) or [B, state_dim]
+            hist_head_tokens: optional [B, T-1, hist_pool_tokens, D_vis] (past head-cam pooled tokens)
+        Returns:
+            [B, num_latents, d_model]
+        """
         bsz = vis_tokens.shape[0]
+        if state_seq_norm.ndim == 2:
+            state_seq_norm = state_seq_norm.unsqueeze(1)
+        t_len = state_seq_norm.shape[1]
+        dtype = vis_tokens.dtype
+
+        seq_parts: List[torch.Tensor] = []
+
+        # Past timesteps k = 0 .. t_len-2 (chronological order)
+        s_all = self.state_proj(state_seq_norm)  # [B, T, d_model]
+        if t_len > 1:
+            t_past = t_len - 1
+            if hist_head_tokens is not None and hist_head_tokens.shape[1] == t_past:
+                hv = self.vis_proj(hist_head_tokens)  # [B, T-1, G^2, d_model]
+                hv = hv + self.hist_patch_pos_embed.to(dtype) + self.time_embed[:, :t_past].to(dtype)
+                for k in range(t_past):
+                    st_k = s_all[:, k : k + 1, :] + self.time_embed[:, k, :, :].to(dtype)
+                    seq_parts.append(hv[:, k, :, :])
+                    seq_parts.append(st_k)
+            else:
+                for k in range(t_past):
+                    st_k = s_all[:, k : k + 1, :] + self.time_embed[:, k, :, :].to(dtype)
+                    seq_parts.append(st_k)
+
+        # Current timestep t (index = min(t_len - 1, history_steps - 1))
+        cur_t_idx = min(t_len - 1, self.history_steps - 1)
+        cur_time_emb = self.time_embed[:, cur_t_idx, :, :].to(dtype)
+
         v = self.vis_proj(vis_tokens)
         v = v.view(bsz, self.num_cameras, self.patches_per_cam, -1)
-        v = v + self.cam_embed.to(v.dtype) + self.patch_pos_embed.to(v.dtype)
+        v = v + self.cam_embed.to(dtype) + self.patch_pos_embed.to(dtype) + cur_time_emb.unsqueeze(1)
         v = v.reshape(bsz, self.num_cameras * self.patches_per_cam, -1)
+        s_cur = s_all[:, -1:, :] + cur_time_emb
 
-        s = self.state_proj(state_norm).unsqueeze(1)
-        x = torch.cat([v, s], dim=1)  # [B, 589, d_model]
+        seq_parts.append(v)
+        seq_parts.append(s_cur)
+        x = torch.cat(seq_parts, dim=1)  # [B, 51 + 768 + 1 = 820, d_model]
 
         for layer in self.layers:
             if self.use_grad_checkpoint and self.training:
@@ -439,7 +662,7 @@ class HybridMamba2AttentionEncoder(nn.Module):
 
 
 # ==============================================================================
-# 3. Pretrained BAGEL-7B-MoT World Model (4-bit NF4 + LoRA)
+# 3. Optional Pretrained BAGEL-7B-MoT World Model (disabled by default in v2)
 # ==============================================================================
 
 
@@ -448,7 +671,7 @@ def _load_bagel_understanding_backbone(
     quant_cfg: Any,
     compute_dtype: torch.dtype,
 ) -> Tuple[nn.Module, int]:
-    """Load BAGEL-7B-MoT's Qwen2+QK-Norm understanding backbone from ema.safetensors (supports 4-bit NF4)."""
+    """Load BAGEL-7B-MoT's Qwen2+QK-Norm understanding backbone from ema.safetensors."""
     import json
     from pathlib import Path
     from huggingface_hub import hf_hub_download
@@ -473,17 +696,15 @@ def _load_bagel_understanding_backbone(
     with open(cfg_file, "r", encoding="utf-8") as f:
         raw_cfg = json.load(f)
 
-    # Fallback to standard AutoModel if a custom non-BAGEL model_id is configured
     if raw_cfg.get("model_type") != "bagel" and "llm_config" not in raw_cfg:
         base = AutoModel.from_pretrained(
             model_id,
             quantization_config=quant_cfg,
-            dtype=compute_dtype,
+            torch_dtype=compute_dtype,
             trust_remote_code=True,
             low_cpu_mem_usage=True,
         )
-        hidden_dim = int(getattr(base.config, "hidden_size", 3584))
-        return base, hidden_dim
+        return base, int(getattr(base.config, "hidden_size", 3584))
 
     llm_dict = dict(raw_cfg.get("llm_config", {}))
     qk_norm = bool(llm_dict.pop("qk_norm", True))
@@ -492,8 +713,6 @@ def _load_bagel_understanding_backbone(
     qwen_cfg.qk_norm = qk_norm
 
     class BagelQwen2Attention(Qwen2Attention):
-        """BAGEL's Qwen2 self-attention with per-head RMSNorm (q_norm / k_norm)."""
-
         def __init__(self, config: Qwen2Config, layer_idx: int) -> None:
             super().__init__(config, layer_idx)
             self.use_qk_norm = bool(getattr(config, "qk_norm", True))
@@ -511,7 +730,6 @@ def _load_bagel_understanding_backbone(
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
             input_shape = hidden_states.shape[:-1]
             hidden_shape = (*input_shape, -1, self.head_dim)
-
             q = self.q_proj(hidden_states).view(hidden_shape)
             k = self.k_proj(hidden_states).view(hidden_shape)
             if self.use_qk_norm:
@@ -523,15 +741,12 @@ def _load_bagel_understanding_backbone(
 
             cos, sin = position_embeddings
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
             if past_key_values is not None:
                 key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
             attn_impl = getattr(self.config, "_attn_implementation", "eager")
             if hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
-                attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-                    attn_impl, eager_attention_forward
-                )
+                attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, eager_attention_forward)
             elif attn_impl != "eager" and attn_impl in ALL_ATTENTION_FUNCTIONS:
                 attention_interface = ALL_ATTENTION_FUNCTIONS[attn_impl]
             else:
@@ -594,8 +809,6 @@ def _load_bagel_understanding_backbone(
     else:
         ema_file = Path(hf_hub_download(repo_id=model_id, filename="ema.safetensors"))
 
-    # Create a lightweight symlinked directory view so HF from_pretrained streams ONLY
-    # language_model.model.* into 4-bit NF4 without requiring ae.safetensors from the index.
     view_dir = ema_file.parent / "_bagel_und_hf_view"
     view_dir.mkdir(parents=True, exist_ok=True)
     link_target = view_dir / "model.safetensors"
@@ -621,7 +834,7 @@ def _load_bagel_understanding_backbone(
 
 
 class BagelWorldModelWrapper(nn.Module):
-    """Wraps ByteDance-Seed/BAGEL-7B-MoT in 4-bit NF4 + LoRA to provide world-model context tokens."""
+    """Optional BAGEL-7B-MoT wrapper (disabled in v2 for 3x faster training & lean 3.5 GB inference)."""
 
     def __init__(
         self,
@@ -633,7 +846,7 @@ class BagelWorldModelWrapper(nn.Module):
         lora_r: int = 16,
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
-        enabled: bool = True,
+        enabled: bool = False,
         inference_only: bool = False,
     ) -> None:
         super().__init__()
@@ -679,7 +892,6 @@ class BagelWorldModelWrapper(nn.Module):
                 gradient_checkpointing_kwargs={"use_reentrant": False},
             )
 
-        # Attach LoRA to language/world-model attention projections
         lora_cfg = LoraConfig(
             r=lora_r,
             lora_alpha=lora_alpha,
@@ -689,12 +901,10 @@ class BagelWorldModelWrapper(nn.Module):
         )
         self.bagel = get_peft_model(base, lora_cfg)
 
-        # Pre-tokenize fixed ChamberServiceTask prompt once
         enc = self.tokenizer(task_prompt, return_tensors="pt", add_special_tokens=True)
         self.register_buffer("prompt_ids", enc["input_ids"], persistent=False)
         self.register_buffer("prompt_mask", enc["attention_mask"], persistent=False)
 
-        # Visual-to-BAGEL bridge & output resampler -> [B, context_tokens, d_out]
         self.vis_to_bagel = nn.Sequential(
             nn.Conv2d(3, 256, kernel_size=16, stride=16),
             nn.GELU(),
@@ -717,15 +927,12 @@ class BagelWorldModelWrapper(nn.Module):
         return m
 
     def forward(self, images: torch.Tensor) -> Optional[torch.Tensor]:
-        """Args: images [B, 3, 3, 224, 224] in [0, 1]. Returns [B, context_tokens, d_out] or None."""
         if not self.enabled or self.bagel is None:
             return None
-
         bsz, n_cams, c, h, w = images.shape
         device = images.device
-        # Normalize to [-1, 1] for BAGEL visual bridge
         x = (images.reshape(bsz * n_cams, c, h, w) * 2.0) - 1.0
-        v_feat = self.vis_to_bagel(x.to(self.vis_to_bagel[0].weight.dtype))  # [B*3, H_bagel, 7, 7]
+        v_feat = self.vis_to_bagel(x.to(self.vis_to_bagel[0].weight.dtype))
         v_tok = v_feat.flatten(2).transpose(1, 2).reshape(bsz, n_cams * 49, self._bagel_hidden_dim)
 
         llm = self._get_llm_backbone()
@@ -745,12 +952,14 @@ class BagelWorldModelWrapper(nn.Module):
 
 
 # ==============================================================================
-# 4. Pretrained lerobot/pi05_base Flow-Matching Action Expert (10-Step Euler ODE)
+# 4. Fixed Pretrained lerobot/pi05_base Flow-Matching Action Expert
+#    - 1D RoPE (matches pretrained Gemma projections)
+#    - Block-causal prefix attention mask (noisy actions never corrupt context)
+#    - Dedicated binary gripper classification head (class-balanced BCE)
 # ==============================================================================
 
 
 def _sinusoidal_timestep_embed(tau: torch.Tensor, dim: int) -> torch.Tensor:
-    """Sinusoidal embedding for continuous flow time tau in [0, 1]."""
     half = dim // 2
     freqs = torch.exp(
         -math.log(10000.0) * torch.arange(0, half, device=tau.device, dtype=torch.float32) / max(1, half - 1)
@@ -763,7 +972,7 @@ def _sinusoidal_timestep_embed(tau: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 class GemmaExpertBlock(nn.Module):
-    """Exact pi0/pi0.5 Gemma Action Expert transformer block (GQA 8:1, head_dim=256, SwiGLU, AdaRMS)."""
+    """pi0/pi0.5 Gemma Action Expert block with RoPE, GQA 8:1, AdaRMSNorm, and block-causal mask."""
 
     def __init__(
         self,
@@ -790,17 +999,28 @@ class GemmaExpertBlock(nn.Module):
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor, time_cond: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        time_cond: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         h = self.input_layernorm(x, time_cond)
         q = self.q_proj(h).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(h).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(h).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = _apply_rope(q, rope_cos, rope_sin)
+        k = _apply_rope(k, rope_cos, rope_sin)
+
         if self.kv_repeat > 1:
             k = k.repeat_interleave(self.kv_repeat, dim=1)
             v = v.repeat_interleave(self.kv_repeat, dim=1)
 
-        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         attn = attn.transpose(1, 2).reshape(bsz, seq_len, self.num_heads * self.head_dim)
         x = x + self.o_proj(attn)
 
@@ -810,7 +1030,7 @@ class GemmaExpertBlock(nn.Module):
 
 
 class Pi05PretrainedFlowExpert(nn.Module):
-    """18-layer Gemma Flow-Matching Action Expert initialized from lerobot/pi05_base pretrained weights."""
+    """18-layer Gemma Flow-Matching Action Expert with RoPE, block-causal prefix mask, and BCE gripper head."""
 
     def __init__(
         self,
@@ -822,21 +1042,25 @@ class Pi05PretrainedFlowExpert(nn.Module):
         num_heads: int = 8,
         num_kv_heads: int = 1,
         head_dim: int = 256,
-        state_dim: int = 77,
-        action_dim: int = 20,
-        chunk_size: int = 16,
+        state_dim: int = 89,
+        flow_action_dim: int = FLOW_ACTION_DIM,
+        chunk_size: int = 32,
+        history_steps: int = 4,
         num_flow_steps: int = 10,
         use_grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
-        self.action_dim = action_dim
+        self.flow_action_dim = flow_action_dim
         self.chunk_size = chunk_size
+        self.history_steps = max(1, int(history_steps))
+        self.head_dim = head_dim
         self.num_flow_steps = num_flow_steps
         self.use_grad_checkpoint = use_grad_checkpoint
 
         self.state_in_proj = nn.Linear(state_dim, hidden_size)
-        self.action_in_proj = nn.Linear(action_dim, hidden_size)
+        self.state_time_embed = nn.Parameter(torch.randn(1, self.history_steps, hidden_size) * 0.02)
+        self.action_in_proj = nn.Linear(flow_action_dim, hidden_size)
         self.action_pos_embed = nn.Parameter(torch.randn(1, chunk_size, hidden_size) * 0.02)
         self.time_mlp = nn.Sequential(
             nn.Linear(hidden_size, hidden_size),
@@ -857,13 +1081,14 @@ class Pi05PretrainedFlowExpert(nn.Module):
             ]
         )
         self.final_norm = AdaptiveRMSNorm(hidden_size, hidden_size)
-        self.action_out_proj = nn.Linear(hidden_size, action_dim)
+        self.action_out_proj = nn.Linear(hidden_size, flow_action_dim)
+        # Dedicated binary close-probability logits head [B, chunk_size, 2] (1 = CLOSE, 0 = OPEN)
+        self.gripper_logits_head = nn.Linear(hidden_size, 2)
 
         if load_pretrained:
             self._load_pretrained_pi05_weights(pi05_model_id)
 
     def _load_pretrained_pi05_weights(self, model_id: str) -> None:
-        """Load pretrained gemma_expert.* weights directly from lerobot/pi05_base safetensors on HF Hub."""
         try:
             from huggingface_hub import hf_hub_download
             from safetensors.torch import load_file
@@ -877,9 +1102,6 @@ class Pi05PretrainedFlowExpert(nn.Module):
         own_sd = self.state_dict()
         loaded = 0
         for raw_k, raw_v in raw_sd.items():
-            # Map lerobot/pi05_base key layout:
-            # model.paligemma_with_expert.gemma_expert.model.layers.{i}.self_attn.{q,k,v,o}_proj.weight
-            # model.paligemma_with_expert.gemma_expert.model.layers.{i}.mlp.{gate,up,down}_proj.weight
             if "gemma_expert" not in raw_k:
                 continue
             sub = raw_k.split("gemma_expert.", 1)[1]
@@ -896,60 +1118,93 @@ class Pi05PretrainedFlowExpert(nn.Module):
             flush=True,
         )
 
-    def predict_velocity(
+    def _build_block_causal_mask(
+        self,
+        prefix_len: int,
+        action_len: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Boolean mask [1, 1, L, L]: prefix attends ONLY to prefix; action tokens attend to prefix + action."""
+        total = prefix_len + action_len
+        mask = torch.ones((total, total), device=device, dtype=torch.bool)
+        mask[:prefix_len, prefix_len:] = False
+        return mask.unsqueeze(0).unsqueeze(0)
+
+    def predict_velocity_and_grippers(
         self,
         context_tokens: torch.Tensor,
-        state_norm: torch.Tensor,
+        state_seq_norm: torch.Tensor,
         noisy_actions: torch.Tensor,
         tau: torch.Tensor,
-    ) -> torch.Tensor:
-        """Predict conditional flow velocity v_theta(A_tau, o_t, tau) of shape [B, chunk_size, action_dim]."""
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Predict flow velocity [B, chunk_size, 23] AND binary gripper close logits [B, chunk_size, 2]."""
         w_dtype = self.state_in_proj.weight.dtype
         time_emb = _sinusoidal_timestep_embed(tau, self.hidden_size).to(dtype=w_dtype)
         time_cond = self.time_mlp(time_emb)
 
-        st_tok = self.state_in_proj(state_norm.to(dtype=w_dtype)).unsqueeze(1)
+        if state_seq_norm.ndim == 2:
+            state_seq_norm = state_seq_norm.unsqueeze(1)
+        t_st = state_seq_norm.shape[1]
+        st_tok = self.state_in_proj(state_seq_norm.to(dtype=w_dtype))
+        st_tok = st_tok + self.state_time_embed[:, :t_st, :].to(dtype=w_dtype)
+
         act_tok = self.action_in_proj(noisy_actions.to(dtype=w_dtype)) + self.action_pos_embed.to(dtype=w_dtype)
 
-        seq = torch.cat([context_tokens.to(dtype=w_dtype), st_tok, act_tok], dim=1)
+        ctx = context_tokens.to(dtype=w_dtype)
+        prefix_len = ctx.shape[1] + st_tok.shape[1]
+        seq = torch.cat([ctx, st_tok, act_tok], dim=1)
+
+        rope_cos, rope_sin = _compute_rope_cos_sin(seq.shape[1], self.head_dim, seq.device, seq.dtype)
+        attn_mask = self._build_block_causal_mask(prefix_len, self.chunk_size, seq.device)
+
         for layer in self.layers:
             if self.use_grad_checkpoint and self.training:
-                seq = checkpoint(layer, seq, time_cond, use_reentrant=False)
+                seq = checkpoint(layer, seq, time_cond, rope_cos, rope_sin, attn_mask, use_reentrant=False)
             else:
-                seq = layer(seq, time_cond)
+                seq = layer(seq, time_cond, rope_cos, rope_sin, attn_mask)
 
-        act_out = self.final_norm(seq[:, -self.chunk_size :, :], time_cond)
-        return self.action_out_proj(act_out)
+        act_hidden = self.final_norm(seq[:, -self.chunk_size :, :], time_cond)
+        pred_v = self.action_out_proj(act_hidden)
+        grip_logits = self.gripper_logits_head(act_hidden)
+        return pred_v, grip_logits
 
     @torch.no_grad()
     def sample_euler(
         self,
         context_tokens: torch.Tensor,
-        state_norm: torch.Tensor,
+        state_seq_norm: torch.Tensor,
         num_steps: Optional[int] = None,
-    ) -> torch.Tensor:
-        """Integrate ODE from Gaussian noise A_0 ~ N(0, I) to clean normalized actions A_1 in K Euler steps."""
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Integrate Euler ODE from Gaussian noise A_0 -> clean normalized 23-D actions + gripper close probs."""
         steps = int(num_steps or self.num_flow_steps)
-        bsz = state_norm.shape[0]
-        device = state_norm.device
+        bsz = state_seq_norm.shape[0]
+        device = state_seq_norm.device
         dtype = context_tokens.dtype
 
-        a_t = torch.randn(bsz, self.chunk_size, self.action_dim, device=device, dtype=dtype)
+        a_t = torch.randn(bsz, self.chunk_size, self.flow_action_dim, device=device, dtype=dtype)
         dt = 1.0 / float(steps)
+        last_grip_logits: Optional[torch.Tensor] = None
         for i in range(steps):
             tau = torch.full((bsz,), float(i) * dt, device=device, dtype=torch.float32)
-            v = self.predict_velocity(context_tokens, state_norm, a_t, tau)
+            v, grip_logits = self.predict_velocity_and_grippers(context_tokens, state_seq_norm, a_t, tau)
             a_t = a_t + dt * v
-        return a_t
+            last_grip_logits = grip_logits
+
+        # One clean read of gripper close probabilities at tau=1.0 on the denoised chunk
+        tau_one = torch.ones((bsz,), device=device, dtype=torch.float32)
+        _, final_grip_logits = self.predict_velocity_and_grippers(context_tokens, state_seq_norm, a_t, tau_one)
+        grip_close_probs = torch.sigmoid(final_grip_logits.float())
+        _ = last_grip_logits
+        return a_t, grip_close_probs
 
 
 # ==============================================================================
-# 5. Full FearMambaPolicy Wrapper (Trainable-Only Checkpointing + Loss)
+# 5. Full FearMambaPolicy v2 Wrapper
 # ==============================================================================
 
 
 class FearMambaPolicy(nn.Module):
-    """Complete fear_mamba VLA policy combining DINOv3 + Hybrid Mamba-2/Attn + BAGEL + pi0.5 Flow Expert."""
+    """Complete fear_mamba v2 VLA policy (Temporal DINOv2-Giant + Mamba-2/SDPA + RoPE Block-Causal pi0.5)."""
 
     def __init__(
         self,
@@ -960,29 +1215,35 @@ class FearMambaPolicy(nn.Module):
         super().__init__()
         mcfg = cfg["model"]
         tcfg = cfg.get("training", {})
+        dcfg = cfg["dataset"]
         task_prompt = cfg.get("task", {}).get("prompt", "Service the semiconductor chamber.")
 
-        self.state_dim = int(mcfg["state_dim"])
-        self.action_dim = int(mcfg["action_dim"])
-        self.chunk_size = int(mcfg["chunk_size"])
+        self.state_dim = int(mcfg["state_dim"])  # 89
+        self.action_dim = int(mcfg["action_dim"])  # 19 (native simulator action dim)
+        self.flow_action_dim = int(mcfg.get("flow_action_dim", FLOW_ACTION_DIM))  # 23
+        self.chunk_size = int(mcfg["chunk_size"])  # 32
+        self.history_steps = int(dcfg.get("history_steps", 4))
+        self.hist_pool_grid = int(mcfg.get("hist_pool_grid", 4))
         self.num_flow_steps = int(mcfg.get("num_flow_steps", 10))
-        grad_ckpt = False if inference_only else bool(tcfg.get("gradient_checkpointing", True))
+        self.state_norm_clip = float(mcfg.get("state_norm_clip", 5.0))
+        grad_ckpt = False if inference_only else bool(tcfg.get("gradient_checkpointing", False))
 
         self.register_buffer("state_mean", torch.zeros(self.state_dim))
         self.register_buffer("state_std", torch.ones(self.state_dim))
-        self.register_buffer("action_mean", torch.zeros(self.action_dim))
-        self.register_buffer("action_std", torch.ones(self.action_dim))
+        self.register_buffer("action_mean", torch.zeros(self.flow_action_dim))
+        self.register_buffer("action_std", torch.ones(self.flow_action_dim))
 
-        # 1. Pretrained Frozen DINOv3 ViT-H+/16 (NO spatial pooling)
+        # 1. Pretrained Frozen Vision Backbone
         self.vision = DINOv3NoPoolBackbone(
             model_id=mcfg["vision_model_id"],
             embed_dim=int(mcfg["vision_embed_dim"]),
             patches_per_cam=int(mcfg["patches_per_cam"]),
+            hist_pool_grid=self.hist_pool_grid,
             freeze=bool(mcfg.get("freeze_vision", True)),
             mock=mock_backbones,
         )
 
-        # 2. Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention High-Level Policy (Trained From Scratch)
+        # 2. Temporal+Spatial Hybrid Mamba-2 (SSD) + Native SDPA FlashAttention Encoder
         self.high_level = HybridMamba2AttentionEncoder(
             vision_embed_dim=self.vision.embed_dim,
             state_dim=self.state_dim,
@@ -995,18 +1256,20 @@ class FearMambaPolicy(nn.Module):
             mamba_headdim=int(mcfg["mamba_headdim"]),
             mamba_chunk_size=int(mcfg["mamba_chunk_size"]),
             attn_num_heads=int(mcfg["attn_num_heads"]),
-            num_cameras=len(cfg["dataset"]["cameras"]),
+            num_cameras=len(dcfg["cameras"]),
             patches_per_cam=int(mcfg["patches_per_cam"]),
+            history_steps=self.history_steps,
+            hist_pool_tokens=self.hist_pool_grid * self.hist_pool_grid,
             num_latents=int(mcfg["high_level_latents"]),
             dropout=float(mcfg.get("dropout", 0.05)),
             use_grad_checkpoint=grad_ckpt,
         )
 
-        # 3. Pretrained BAGEL-7B-MoT World Model (4-bit NF4 + LoRA)
-        use_bagel = bool(mcfg.get("use_bagel", True)) and (not mock_backbones)
+        # 3. Optional BAGEL-7B-MoT World Model (disabled in v2)
+        use_bagel = bool(mcfg.get("use_bagel", False)) and (not mock_backbones)
         expert_dim = int(mcfg["expert_hidden_size"])
         self.world_model = BagelWorldModelWrapper(
-            model_id=mcfg["bagel_model_id"],
+            model_id=mcfg.get("bagel_model_id", "ByteDance-Seed/BAGEL-7B-MoT"),
             task_prompt=task_prompt,
             d_out=expert_dim,
             context_tokens=int(mcfg.get("bagel_context_tokens", 32)),
@@ -1024,7 +1287,7 @@ class FearMambaPolicy(nn.Module):
             else nn.Identity()
         )
 
-        # 4. Pretrained lerobot/pi05_base Gemma Flow-Matching Action Expert
+        # 4. Fixed Pretrained lerobot/pi05_base Flow-Matching Action Expert
         self.action_expert = Pi05PretrainedFlowExpert(
             pi05_model_id=mcfg["pi05_model_id"],
             load_pretrained=bool(mcfg.get("load_pretrained_pi05", True)) and (not mock_backbones),
@@ -1035,16 +1298,20 @@ class FearMambaPolicy(nn.Module):
             num_kv_heads=int(mcfg["expert_num_kv_heads"]),
             head_dim=int(mcfg["expert_head_dim"]),
             state_dim=self.state_dim,
-            action_dim=self.action_dim,
+            flow_action_dim=self.flow_action_dim,
             chunk_size=self.chunk_size,
+            history_steps=self.history_steps,
             num_flow_steps=self.num_flow_steps,
             use_grad_checkpoint=grad_ckpt,
         )
 
-        self.eef_weight = float(tcfg.get("eef_weight", 2.5))
-        self.quat_weight = float(tcfg.get("quat_weight", 2.5))
-        self.grip_weight = float(tcfg.get("grip_weight", 2.0))
-        self.base_weight = float(tcfg.get("base_weight", 1.0))
+        self.eef_weight = float(tcfg.get("eef_weight", 3.0))
+        self.rot_weight = float(tcfg.get("rot_weight", tcfg.get("quat_weight", 2.5)))
+        self.grip_weight = float(tcfg.get("grip_weight", 3.0))
+        self.grip_bce_weight = float(tcfg.get("grip_bce_weight", 1.5))
+        self.base_weight = float(tcfg.get("base_weight", 2.5))
+        grip_pos_w = tcfg.get("grip_bce_pos_weight", [12.0, 1.5])
+        self.register_buffer("grip_bce_pos_weight", torch.tensor(grip_pos_w, dtype=torch.float32), persistent=False)
 
     def set_norm_stats(self, stats: Dict[str, torch.Tensor]) -> None:
         self.state_mean.copy_(stats["state_mean"].to(self.state_mean.device))
@@ -1052,83 +1319,113 @@ class FearMambaPolicy(nn.Module):
         self.action_mean.copy_(stats["action_mean"].to(self.action_mean.device))
         self.action_std.copy_(stats["action_std"].to(self.action_std.device))
 
-    def encode_context(self, images: torch.Tensor, state_norm: torch.Tensor) -> torch.Tensor:
-        vis_tokens = self.vision(images)  # [B, 3*patches_per_cam, D_vis] (no pooling!)
+    def normalize_state(self, state_seq: torch.Tensor) -> torch.Tensor:
+        """Normalize clean 89-D state with floor clamp (0.02) and outlier clipping ([-5, 5])."""
+        st_norm = (state_seq.float() - self.state_mean.float()) / torch.clamp(self.state_std.float(), min=0.02)
+        return torch.clamp(st_norm, -self.state_norm_clip, self.state_norm_clip)
+
+    def encode_context(
+        self,
+        images: torch.Tensor,
+        state_seq_norm: torch.Tensor,
+        hist_head_images: Optional[torch.Tensor] = None,
+        hist_head_tokens: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode current 3 cams + temporal head memory + state sequence -> (context_tokens, cur_head_pooled)."""
+        vis_tokens = self.vision(images)  # [B, 3*patches_per_cam, D_vis]
+        # Extract pooled current head-cam tokens [B, 16, D_vis] for zero-cost inference history caching
+        cur_head_patches = vis_tokens[:, : self.vision.patches_per_cam, :]
+        cur_head_pooled = self.vision.pool_spatial_tokens(cur_head_patches)
+
+        if hist_head_tokens is None and hist_head_images is not None and hist_head_images.shape[1] > 0:
+            hist_head_tokens = self.vision.encode_history_pooled(hist_head_images)
+
         hl_dtype = self.high_level.cam_embed.dtype
+        hl_in_hist = hist_head_tokens.to(dtype=hl_dtype) if hist_head_tokens is not None else None
         hl_tokens = self.hl_to_expert(
-            self.high_level(vis_tokens.to(dtype=hl_dtype), state_norm.to(dtype=hl_dtype))
+            self.high_level(
+                vis_tokens.to(dtype=hl_dtype),
+                state_seq_norm.to(dtype=hl_dtype),
+                hist_head_tokens=hl_in_hist,
+            )
         )
         wm_tokens = self.world_model(images)
         if wm_tokens is not None:
-            return torch.cat([hl_tokens, wm_tokens.to(hl_tokens.dtype)], dim=1)
-        return hl_tokens
+            ctx = torch.cat([hl_tokens, wm_tokens.to(hl_tokens.dtype)], dim=1)
+        else:
+            ctx = hl_tokens
+        return ctx, cur_head_pooled
 
     def forward_loss(
         self,
         images: torch.Tensor,
-        state: torch.Tensor,
-        actions: torch.Tensor,
+        state_seq: torch.Tensor,
+        actions_19d: torch.Tensor,
+        hist_head_images: Optional[torch.Tensor] = None,
         state_noise_std: float = 0.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Conditional Flow Matching loss with pi0.5 Beta time schedule + sign-invariant quaternion loss."""
-        state_norm = (state - self.state_mean) / torch.clamp(self.state_std, min=1e-5)
+        """Direct velocity Flow Matching loss in 23-D sign-free space + class-balanced BCE gripper loss."""
+        state_norm = self.normalize_state(state_seq)
         if self.training and state_noise_std > 0.0:
             state_norm = state_norm + torch.randn_like(state_norm) * state_noise_std
 
-        act_std_c = torch.clamp(self.action_std, min=1e-5)
-        actions_norm = (actions - self.action_mean) / act_std_c
+        actions_23d = actions_19d_to_flow23d(actions_19d)  # [B, H, 23]
+        act_std_c = torch.clamp(self.action_std.float(), min=1e-4)
+        actions_norm = (actions_23d - self.action_mean.float()) / act_std_c
 
-        bsz = actions.shape[0]
-        device = actions.device
-        # pi0 / pi0.5 Beta(1.5, 1.0) flow-time sampling emphasizing low-noise precision
+        bsz = actions_norm.shape[0]
+        device = actions_norm.device
         beta_dist = torch.distributions.Beta(
             torch.tensor(1.5, device=device), torch.tensor(1.0, device=device)
         )
         tau = beta_dist.sample((bsz,)) * 0.999 + 0.001  # [B] in (0.001, 1.0)
 
         noise = torch.randn_like(actions_norm)
-        tau_view = tau.view(bsz, 1, 1).to(actions_norm.dtype)
+        tau_view = tau.view(bsz, 1, 1)
         noisy_actions = tau_view * actions_norm + (1.0 - tau_view) * noise
         target_v = actions_norm - noise
 
-        ctx = self.encode_context(images, state_norm)
-        pred_v = self.action_expert.predict_velocity(ctx, state_norm, noisy_actions, tau)
-
-        # Component-wise Flow Matching MSE
-        loss_xyz = 0.5 * (
-            F.mse_loss(pred_v[..., 0:3], target_v[..., 0:3])
-            + F.mse_loss(pred_v[..., 7:10], target_v[..., 7:10])
+        ctx, _ = self.encode_context(images, state_norm, hist_head_images=hist_head_images)
+        pred_v, grip_logits = self.action_expert.predict_velocity_and_grippers(
+            ctx, state_norm, noisy_actions, tau
         )
-        loss_grip = F.mse_loss(pred_v[..., 14:16], target_v[..., 14:16])
-        loss_base = F.mse_loss(pred_v[..., 16:20], target_v[..., 16:20])
+        pred_v_f = pred_v.float()
 
-        # Sign-invariant quaternion loss in reconstructed clean action space (handles q == -q)
-        pred_a1_norm = noisy_actions + (1.0 - tau_view) * pred_v
-        pred_raw = pred_a1_norm * act_std_c + self.action_mean
-        tgt_raw = actions
-        ql = torch.minimum(
-            (pred_raw[..., 3:7] - tgt_raw[..., 3:7]).pow(2).mean(dim=-1),
-            (pred_raw[..., 3:7] + tgt_raw[..., 3:7]).pow(2).mean(dim=-1),
-        ).mean()
-        qr = torch.minimum(
-            (pred_raw[..., 10:14] - tgt_raw[..., 10:14]).pow(2).mean(dim=-1),
-            (pred_raw[..., 10:14] + tgt_raw[..., 10:14]).pow(2).mean(dim=-1),
-        ).mean()
-        loss_quat = 0.5 * (ql + qr)
+        # Direct velocity MSE across ALL continuous components (zero vanishing (1-tau)^2!)
+        loss_xyz = 0.5 * (
+            F.mse_loss(pred_v_f[..., 0:3], target_v[..., 0:3])
+            + F.mse_loss(pred_v_f[..., 9:12], target_v[..., 9:12])
+        )
+        loss_rot6d = 0.5 * (
+            F.mse_loss(pred_v_f[..., 3:9], target_v[..., 3:9])
+            + F.mse_loss(pred_v_f[..., 12:18], target_v[..., 12:18])
+        )
+        loss_grip_fm = F.mse_loss(pred_v_f[..., 18:20], target_v[..., 18:20])
+        loss_base = F.mse_loss(pred_v_f[..., 20:23], target_v[..., 20:23])
 
-        denom = self.eef_weight + self.quat_weight + self.grip_weight + self.base_weight
+        # Class-balanced binary gripper classification loss (1 = CLOSE (< 0), 0 = OPEN (>= 0))
+        grip_target_close = (actions_19d[..., 14:16] < 0.0).float()
+        loss_grip_bce = F.binary_cross_entropy_with_logits(
+            grip_logits.float(),
+            grip_target_close,
+            pos_weight=self.grip_bce_pos_weight.to(device=device),
+        )
+
+        denom = self.eef_weight + self.rot_weight + self.grip_weight + self.base_weight + self.grip_bce_weight
         total = (
             self.eef_weight * loss_xyz
-            + self.quat_weight * loss_quat
-            + self.grip_weight * loss_grip
+            + self.rot_weight * loss_rot6d
+            + self.grip_weight * loss_grip_fm
             + self.base_weight * loss_base
+            + self.grip_bce_weight * loss_grip_bce
         ) / denom
 
         return total, {
             "total": float(total.item()),
             "fm_xyz": float(loss_xyz.item()),
-            "fm_quat": float(loss_quat.item()),
-            "fm_grip": float(loss_grip.item()),
+            "fm_rot6d": float(loss_rot6d.item()),
+            "fm_grip": float(loss_grip_fm.item()),
+            "bce_grip": float(loss_grip_bce.item()),
             "fm_base": float(loss_base.item()),
         }
 
@@ -1136,24 +1433,38 @@ class FearMambaPolicy(nn.Module):
     def sample_actions(
         self,
         images: torch.Tensor,
-        state: torch.Tensor,
+        state_seq: torch.Tensor,
+        hist_head_images: Optional[torch.Tensor] = None,
+        hist_head_tokens: Optional[torch.Tensor] = None,
         num_steps: Optional[int] = None,
-    ) -> torch.Tensor:
-        """Sample clean [B, chunk_size, 20] actions via 10-step Euler ODE and unit-normalize arm quaternions."""
-        state_norm = (state - self.state_mean) / torch.clamp(self.state_std, min=1e-5)
-        ctx = self.encode_context(images, state_norm)
-        act_norm = self.action_expert.sample_euler(ctx, state_norm, num_steps=num_steps)
-        actions = act_norm.float() * self.action_std + self.action_mean
+        num_samples: int = 1,
+        grip_thresh: float = 0.5,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample clean native 19-D [B, chunk_size, 19] action chunk + current pooled head token for history cache."""
+        state_norm = self.normalize_state(state_seq)
+        ctx, cur_head_pooled = self.encode_context(
+            images,
+            state_norm,
+            hist_head_images=hist_head_images,
+            hist_head_tokens=hist_head_tokens,
+        )
+        k = max(1, int(num_samples))
+        if k > 1 and ctx.shape[0] == 1:
+            ctx_k = ctx.expand(k, -1, -1).contiguous()
+            st_k = state_norm.expand(k, -1, -1).contiguous() if state_norm.ndim == 3 else state_norm.expand(k, -1).contiguous()
+            act_norm_k, grip_probs_k = self.action_expert.sample_euler(ctx_k, st_k, num_steps=num_steps)
+            act_23_k = act_norm_k.float() * self.action_std.float() + self.action_mean.float()
+            # Average in continuous 23-D space (6D rotation averages smoothly without quat sign-flip!)
+            act_23 = act_23_k.mean(dim=0, keepdim=True)
+            grip_probs = grip_probs_k.mean(dim=0, keepdim=True)
+        else:
+            act_norm, grip_probs = self.action_expert.sample_euler(ctx, state_norm, num_steps=num_steps)
+            act_23 = act_norm.float() * self.action_std.float() + self.action_mean.float()
 
-        # Ensure unit quaternions for left arm [3:7] and right arm [10:14] (Isaac Sim gRPC validity check)
-        for sl in (slice(3, 7), slice(10, 14)):
-            q = actions[..., sl]
-            q_norm = torch.linalg.norm(q, dim=-1, keepdim=True).clamp(min=1e-6)
-            actions[..., sl] = q / q_norm
-        return actions
+        actions_19d = flow23d_to_actions_19d(act_23, grip_close_probs=grip_probs, grip_thresh=grip_thresh)
+        return actions_19d, cur_head_pooled
 
     def trainable_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Extract ONLY trainable parameters (excludes frozen DINOv3 & frozen 4-bit BAGEL base weights)."""
         trainable_names = {name for name, p in self.named_parameters() if p.requires_grad}
         full_sd = self.state_dict()
         return {k: v.detach().cpu() for k, v in full_sd.items() if k in trainable_names}
@@ -1162,5 +1473,4 @@ class FearMambaPolicy(nn.Module):
         missing, unexpected = self.load_state_dict(state_dict, strict=False)
         if unexpected:
             print(f"[FearMambaPolicy] Warning: {len(unexpected)} unexpected keys when loading checkpoint.", flush=True)
-        # Missing keys are expected (frozen DINOv3 + frozen 4-bit BAGEL base weights)
         _ = missing

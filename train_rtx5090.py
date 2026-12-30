@@ -1,13 +1,12 @@
-"""RTX 5090 (32 GB VRAM) training pipeline for fear_mamba across all 900 HDF5 episodes.
+"""RTX 5090 (32 GB VRAM) training pipeline for fear_mamba v2 across all 900 HDF5 episodes.
 
-Features:
-- Trainable-only checkpoints (~1.1 GB, excludes frozen DINOv3 ViT-H+/16 & frozen 4-bit BAGEL base)
-- EMA (decay=0.999) for smooth flow-matching closed-loop rollouts
-- Atomic temp-file + os.replace saves:
-    * latest_resume.pt (overwritten every 2,500 steps with optimizer/scheduler/RNG)
-    * best_val.pt (lowest EMA validation flow-matching loss)
-    * step_015000.pt, step_030000.pt, ... (permanent milestones every 15,000 steps)
-- Loss-saturation early stopping (after min_steps=15,000, stops if EMA val_loss saturates)
+Upgrades in v2:
+- Temporal history window (T=4: [t-24, t-16, t-8, t]) + clean 89-D state (zero wheel noise)
+- Native 19-D actions ([vx, vy, wz]) + sign-free 6D rotations (23-D continuous flow space)
+- Un-normalized binary grippers + class-balanced BCE gripper classification head
+- Transition-aware WeightedRandomSampler (6x gripper toggles, 4x left-close, 3x active base)
+- Fixed RoPE + block-causal prefix attention in pi0.5 Gemma Flow Expert + chunk_size=32
+- Atomic trainable-only checkpoints + EMA (decay=0.999) + live W&B + HF Hub push (checkpoints_v2/)
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 import yaml
 
@@ -45,6 +44,7 @@ except ImportError:
 from .dataset_all_900 import (
     ECM2027AllEpisodesDataset,
     compute_or_load_norm_stats,
+    compute_or_load_sample_weights,
     discover_all_hdf5_episodes,
     split_episodes,
 )
@@ -52,7 +52,7 @@ from .model_pi05_bagel import FearMambaPolicy
 
 
 class ModelEMA:
-    """Exponential Moving Average over trainable parameters only (stored in fp32 on CPU/GPU)."""
+    """Exponential Moving Average over trainable parameters only (stored in fp32)."""
 
     def __init__(self, model: torch.nn.Module, decay: float = 0.999) -> None:
         self.decay = decay
@@ -64,7 +64,6 @@ class ModelEMA:
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module, step: int) -> None:
-        # Warm up decay early in training so EMA tracks quickly from random init
         eff_decay = min(self.decay, (1.0 + step) / (10.0 + step))
         for name, p in model.named_parameters():
             if not p.requires_grad or name not in self.shadow:
@@ -104,7 +103,7 @@ def _atomic_torch_save(payload: Dict[str, Any], path: Path) -> None:
 class HFCheckpointUploader:
     """Asynchronous, non-fatal Hugging Face Hub uploader for checkpoints and training logs."""
 
-    def __init__(self, repo_id: str, private: bool = True, enabled: bool = True) -> None:
+    def __init__(self, repo_id: str, private: bool = False, enabled: bool = True) -> None:
         self.repo_id = repo_id
         self.private = private
         self.enabled = bool(enabled and repo_id)
@@ -238,17 +237,31 @@ def evaluate_validation(
     max_batches: int = 100,
 ) -> Dict[str, float]:
     model.eval()
-    totals: Dict[str, float] = {"total": 0.0, "fm_xyz": 0.0, "fm_quat": 0.0, "fm_grip": 0.0, "fm_base": 0.0}
+    totals: Dict[str, float] = {
+        "total": 0.0,
+        "fm_xyz": 0.0,
+        "fm_rot6d": 0.0,
+        "fm_grip": 0.0,
+        "bce_grip": 0.0,
+        "fm_base": 0.0,
+    }
     n_batches = 0
     with ema.applied_to(model):
         for batch in val_loader:
             if n_batches >= max_batches:
                 break
             images = batch["images"].to(device, non_blocking=True)
-            state = batch["state"].to(device, non_blocking=True)
+            hist_head = batch["hist_head_images"].to(device, non_blocking=True)
+            state_seq = batch["state_seq"].to(device, non_blocking=True)
             actions = batch["actions"].to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                _, metrics = model.forward_loss(images, state, actions, state_noise_std=0.0)
+                _, metrics = model.forward_loss(
+                    images,
+                    state_seq,
+                    actions,
+                    hist_head_images=hist_head,
+                    state_noise_std=0.0,
+                )
             for k in totals:
                 totals[k] += metrics[k]
             n_batches += 1
@@ -265,6 +278,7 @@ def _build_inference_payload(
     val_loss: float,
 ) -> Dict[str, Any]:
     return {
+        "format_version": 2,
         "global_step": step,
         "val_loss": val_loss,
         "config": cfg,
@@ -288,7 +302,7 @@ def _seed_everything(seed: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train fear_mamba on RTX 5090 across all 900 episodes")
+    parser = argparse.ArgumentParser(description="Train fear_mamba v2 on RTX 5090 across all 900 episodes")
     parser.add_argument("--config", type=str, default=str(Path(__file__).resolve().parent / "config.yaml"))
     parser.add_argument("--data-dir", type=str, default=None)
     parser.add_argument("--save-dir", type=str, default=None)
@@ -297,16 +311,17 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--resume", type=str, default=None, help="Path to latest_resume.pt")
-    parser.add_argument("--disable-bagel", action="store_true", help="Disable BAGEL world model (fast debug)")
-    parser.add_argument("--mock-backbones", action="store_true", help="Use lightweight mock backbones for smoke tests")
+    parser.add_argument("--disable-bagel", action="store_true")
+    parser.add_argument("--mock-backbones", action="store_true")
     parser.add_argument("--wandb-mode", type=str, default=None, choices=["online", "offline", "disabled"])
     parser.add_argument("--wandb-project", type=str, default=None)
     parser.add_argument("--wandb-entity", type=str, default=None)
     parser.add_argument("--wandb-run-name", type=str, default=None)
-    parser.add_argument("--hf-repo-id", type=str, default=None, help="Hugging Face model repo ID to push checkpoints")
+    parser.add_argument("--hf-repo-id", type=str, default=None)
+    parser.add_argument("--hf-subdir", type=str, default=None)
     parser.add_argument("--hf-private", dest="hf_private", action="store_true", default=None)
     parser.add_argument("--no-hf-private", dest="hf_private", action="store_false")
-    parser.add_argument("--disable-hf-push", action="store_true", help="Disable pushing checkpoints to Hugging Face")
+    parser.add_argument("--disable-hf-push", action="store_true")
     args = parser.parse_args()
 
     with open(args.config, "r") as f:
@@ -344,6 +359,10 @@ def main() -> None:
         cfg["huggingface"]["repo_id"] = args.hf_repo_id
     elif os.environ.get("HF_REPO_ID"):
         cfg["huggingface"]["repo_id"] = os.environ["HF_REPO_ID"]
+    if args.hf_subdir is not None:
+        cfg["huggingface"]["subdir"] = args.hf_subdir
+    elif os.environ.get("HF_SUBDIR"):
+        cfg["huggingface"]["subdir"] = os.environ["HF_SUBDIR"]
     if args.hf_private is not None:
         cfg["huggingface"]["private"] = args.hf_private
     elif os.environ.get("HF_PRIVATE") is not None:
@@ -358,6 +377,7 @@ def main() -> None:
     mcfg = cfg["model"]
     save_dir = Path(cfg["paths"]["save_dir"])
     save_dir.mkdir(parents=True, exist_ok=True)
+    hf_subdir = str(cfg["huggingface"].get("subdir") or "checkpoints_v2").strip("/")
 
     _seed_everything(int(dcfg.get("split_seed", 42)))
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -387,19 +407,23 @@ def main() -> None:
         state_key=dcfg["state_key"],
         action_key=dcfg["action_key"],
         state_dim=int(mcfg["state_dim"]),
-        action_dim=int(mcfg["action_dim"]),
+        action_dim=int(mcfg["flow_action_dim"]),
     )
+
+    sample_stride = int(dcfg.get("sample_stride", 1))
+    history_steps = int(dcfg.get("history_steps", 4))
+    history_stride = int(dcfg.get("history_stride", 8))
 
     train_ds = ECM2027AllEpisodesDataset(
         entries=train_eps,
         cameras=list(dcfg["cameras"]),
         state_key=dcfg["state_key"],
         action_key=dcfg["action_key"],
-        state_dim=int(mcfg["state_dim"]),
-        action_dim=int(mcfg["action_dim"]),
         chunk_size=int(mcfg["chunk_size"]),
         image_size=int(dcfg["image_size"]),
-        sample_stride=int(dcfg.get("sample_stride", 3)),
+        sample_stride=sample_stride,
+        history_steps=history_steps,
+        history_stride=history_stride,
         augment=bool(dcfg.get("augment", True)),
     )
     val_ds = ECM2027AllEpisodesDataset(
@@ -407,11 +431,11 @@ def main() -> None:
         cameras=list(dcfg["cameras"]),
         state_key=dcfg["state_key"],
         action_key=dcfg["action_key"],
-        state_dim=int(mcfg["state_dim"]),
-        action_dim=int(mcfg["action_dim"]),
         chunk_size=int(mcfg["chunk_size"]),
         image_size=int(dcfg["image_size"]),
-        sample_stride=int(dcfg.get("sample_stride", 3)),
+        sample_stride=max(3, sample_stride),  # Spread val coverage across all 90 val episodes
+        history_steps=history_steps,
+        history_stride=history_stride,
         augment=False,
     )
 
@@ -419,10 +443,36 @@ def main() -> None:
     grad_accum = int(tcfg["grad_accum_steps"])
     num_workers = int(tcfg.get("num_workers", 8))
 
+    train_sampler = None
+    if bool(dcfg.get("use_weighted_sampler", True)):
+        sample_weights = compute_or_load_sample_weights(
+            train_entries=train_eps,
+            sample_stride=sample_stride,
+            action_key=dcfg["action_key"],
+            cache_path=cfg["paths"].get("sample_weights_cache"),
+            left_close_weight=float(dcfg.get("left_close_weight", 4.0)),
+            grip_toggle_weight=float(dcfg.get("grip_toggle_weight", 6.0)),
+            grip_toggle_radius=int(dcfg.get("grip_toggle_radius", 15)),
+            base_active_weight=float(dcfg.get("base_active_weight", 3.0)),
+            base_active_thresh=float(dcfg.get("base_active_thresh", 0.05)),
+        )
+        assert len(sample_weights) == len(train_ds), f"Weight mismatch: {len(sample_weights)} vs {len(train_ds)}"
+        train_sampler = WeightedRandomSampler(
+            weights=sample_weights.double(),
+            num_samples=len(train_ds),
+            replacement=True,
+        )
+        print(
+            f"[train_rtx5090] Transition-aware WeightedRandomSampler active: "
+            f"mean_w={float(sample_weights.mean()):.2f}, boosted={(sample_weights > 1.0).float().mean()*100:.1f}%",
+            flush=True,
+        )
+
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         num_workers=num_workers,
         pin_memory=bool(tcfg.get("pin_memory", True)),
         drop_last=True,
@@ -431,7 +481,7 @@ def main() -> None:
     val_loader = DataLoader(
         val_ds,
         batch_size=batch_size,
-        shuffle=False,
+        shuffle=True,  # Sample diverse episodes/stages in eval_max_batches=100
         num_workers=max(1, num_workers // 2) if num_workers > 0 else 0,
         pin_memory=bool(tcfg.get("pin_memory", True)),
         drop_last=False,
@@ -446,7 +496,7 @@ def main() -> None:
     n_total = sum(p.numel() for p in model.parameters())
     print(
         f"[train_rtx5090] Parameters: trainable={n_trainable/1e6:.2f}M / total={n_total/1e6:.2f}M "
-        f"(bf16={use_bf16})",
+        f"(bf16={use_bf16}, T={history_steps}, state_dim={mcfg['state_dim']}, action={mcfg['action_dim']}D->flow{mcfg['flow_action_dim']}D, chunk={mcfg['chunk_size']})",
         flush=True,
     )
 
@@ -494,14 +544,14 @@ def main() -> None:
     hf_cfg = cfg.get("huggingface", {})
     hf_uploader = HFCheckpointUploader(
         repo_id=str(hf_cfg.get("repo_id") or ""),
-        private=bool(hf_cfg.get("private", True)),
+        private=bool(hf_cfg.get("private", False)),
         enabled=bool(hf_cfg.get("enabled", False)),
     )
     push_every_ckpt = bool(hf_cfg.get("push_every_checkpoint", True))
-    hf_uploader.enqueue(Path(args.config), "config.yaml", "Upload training config.yaml")
+    hf_uploader.enqueue(Path(args.config), f"{hf_subdir}/config.yaml", f"Upload {hf_subdir}/config.yaml")
     norm_cache = cfg["paths"].get("norm_stats_cache")
     if norm_cache and Path(norm_cache).exists():
-        hf_uploader.enqueue(Path(norm_cache), f"checkpoints/{Path(norm_cache).name}", "Upload normalization stats")
+        hf_uploader.enqueue(Path(norm_cache), f"{hf_subdir}/{Path(norm_cache).name}", "Upload v2 normalization stats")
 
     wb_mode = cfg.get("wandb", {}).get("mode", "online")
     wb_run = None
@@ -509,7 +559,7 @@ def main() -> None:
         run_name = (
             args.wandb_run_name
             or os.environ.get("WANDB_RUN_NAME")
-            or f"fear_mamba_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            or f"fear_mamba_v2_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         )
         wb_kwargs: Dict[str, Any] = {
             "project": cfg.get("wandb", {}).get("project", "ecm_2027world"),
@@ -525,9 +575,10 @@ def main() -> None:
     log_csv = save_dir / "train_metrics.csv"
     if not log_csv.exists():
         with open(log_csv, "w", newline="") as f:
-            csv.writer(f).writerow(["step", "train_loss", "val_loss", "lr", "vram_gb", "sec_per_step"])
+            csv.writer(f).writerow(
+                ["step", "train_loss", "val_loss", "val_xyz", "val_rot6d", "val_grip_fm", "val_grip_bce", "val_base", "lr", "vram_gb", "sec_per_step"]
+            )
 
-    # Handle SIGTERM gracefully (e.g., orbit preemption / stop) so resume checkpoint & uploads flush cleanly
     sigterm_received = False
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
@@ -541,9 +592,9 @@ def main() -> None:
     eval_every = int(tcfg.get("eval_every_steps", 2500))
     eval_max_batches = int(tcfg.get("eval_max_batches", 100))
     resume_every = int(tcfg.get("resume_save_every_steps", 2500))
-    milestone_every = int(tcfg.get("milestone_every_steps", 15000))
-    es_min_steps = int(tcfg.get("early_stop_min_steps", 15000))
-    es_patience = int(tcfg.get("early_stop_patience", 4))
+    milestone_every = int(tcfg.get("milestone_every_steps", 20000))
+    es_min_steps = int(tcfg.get("early_stop_min_steps", 999999))
+    es_patience = int(tcfg.get("early_stop_patience", 999))
     es_min_delta = float(tcfg.get("early_stop_min_delta", 1e-4))
     grad_clip = float(tcfg.get("grad_clip", 1.0))
     state_noise_std = float(tcfg.get("state_noise_std", 0.015))
@@ -551,13 +602,20 @@ def main() -> None:
     model.train()
     optimizer.zero_grad(set_to_none=True)
     data_iter = iter(train_loader)
-    pbar = tqdm(total=max_steps, initial=global_step, desc="Training fear_mamba")
+    pbar = tqdm(total=max_steps, initial=global_step, desc="Training fear_mamba v2")
     stopped_early = False
 
     try:
         while global_step < max_steps:
             t0 = time.perf_counter()
-            acc_metrics = {"total": 0.0, "fm_xyz": 0.0, "fm_quat": 0.0, "fm_grip": 0.0, "fm_base": 0.0}
+            acc_metrics = {
+                "total": 0.0,
+                "fm_xyz": 0.0,
+                "fm_rot6d": 0.0,
+                "fm_grip": 0.0,
+                "bce_grip": 0.0,
+                "fm_base": 0.0,
+            }
 
             for _ in range(grad_accum):
                 try:
@@ -567,11 +625,18 @@ def main() -> None:
                     batch = next(data_iter)
 
                 images = batch["images"].to(device, non_blocking=True)
-                state = batch["state"].to(device, non_blocking=True)
+                hist_head = batch["hist_head_images"].to(device, non_blocking=True)
+                state_seq = batch["state_seq"].to(device, non_blocking=True)
                 actions = batch["actions"].to(device, non_blocking=True)
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    loss, m = model.forward_loss(images, state, actions, state_noise_std=state_noise_std)
+                    loss, m = model.forward_loss(
+                        images,
+                        state_seq,
+                        actions,
+                        hist_head_images=hist_head,
+                        state_noise_std=state_noise_std,
+                    )
                     (loss / grad_accum).backward()
 
                 for k in acc_metrics:
@@ -592,15 +657,22 @@ def main() -> None:
             vram_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else 0.0
 
             pbar.update(1)
-            pbar.set_postfix(loss=f"{acc_metrics['total']:.4f}", lr=f"{lr_now:.2e}", vram=f"{vram_gb:.1f}G")
+            pbar.set_postfix(
+                loss=f"{acc_metrics['total']:.4f}",
+                xyz=f"{acc_metrics['fm_xyz']:.4f}",
+                rot=f"{acc_metrics['fm_rot6d']:.4f}",
+                lr=f"{lr_now:.2e}",
+                vram=f"{vram_gb:.1f}G",
+            )
 
             if wb_run is not None and (global_step % 25 == 0 or global_step == 1):
                 wb_run.log(
                     {
                         "train/loss": acc_metrics["total"],
                         "train/fm_xyz": acc_metrics["fm_xyz"],
-                        "train/fm_quat": acc_metrics["fm_quat"],
+                        "train/fm_rot6d": acc_metrics["fm_rot6d"],
                         "train/fm_grip": acc_metrics["fm_grip"],
+                        "train/bce_grip": acc_metrics["bce_grip"],
                         "train/fm_base": acc_metrics["fm_base"],
                         "train/lr": lr_now,
                         "sys/vram_gb": vram_gb,
@@ -618,17 +690,31 @@ def main() -> None:
                 val_loss_logged = val_loss
                 print(
                     f"\n[Eval step={global_step}] val_loss={val_loss:.5f} | "
-                    f"xyz={val_m['fm_xyz']:.5f} quat={val_m['fm_quat']:.5f} "
-                    f"grip={val_m['fm_grip']:.5f} base={val_m['fm_base']:.5f}",
+                    f"xyz={val_m['fm_xyz']:.5f} rot6d={val_m['fm_rot6d']:.5f} "
+                    f"grip_fm={val_m['fm_grip']:.5f} grip_bce={val_m['bce_grip']:.5f} base={val_m['fm_base']:.5f}",
                     flush=True,
                 )
                 if wb_run is not None:
                     wb_run.log({f"val/{k}": v for k, v in val_m.items()}, step=global_step)
 
                 with open(log_csv, "a", newline="") as f:
-                    csv.writer(f).writerow([global_step, acc_metrics["total"], val_loss, lr_now, vram_gb, dt])
+                    csv.writer(f).writerow(
+                        [
+                            global_step,
+                            acc_metrics["total"],
+                            val_loss,
+                            val_m["fm_xyz"],
+                            val_m["fm_rot6d"],
+                            val_m["fm_grip"],
+                            val_m["bce_grip"],
+                            val_m["fm_base"],
+                            lr_now,
+                            vram_gb,
+                            dt,
+                        ]
+                    )
                 if push_every_ckpt:
-                    hf_uploader.enqueue(log_csv, "checkpoints/train_metrics.csv", f"Update train_metrics.csv at step {global_step}")
+                    hf_uploader.enqueue(log_csv, f"{hf_subdir}/train_metrics.csv", f"Update v2 train_metrics.csv at step {global_step}")
 
                 if val_loss < best_val_loss - es_min_delta:
                     best_val_loss = val_loss
@@ -640,8 +726,8 @@ def main() -> None:
                     if push_every_ckpt:
                         hf_uploader.enqueue(
                             best_path,
-                            "checkpoints/best_val.pt",
-                            f"Update best_val.pt (step={global_step}, val_loss={best_val_loss:.5f})",
+                            f"{hf_subdir}/best_val.pt",
+                            f"Update v2 best_val.pt (step={global_step}, val_loss={best_val_loss:.5f})",
                         )
                 elif global_step >= es_min_steps:
                     no_improve_evals += 1
@@ -653,7 +739,6 @@ def main() -> None:
                     if no_improve_evals >= es_patience:
                         stopped_early = True
 
-            # Permanent milestone snapshot every 15,000 steps
             if global_step % milestone_every == 0:
                 ms_path = save_dir / f"step_{global_step:06d}.pt"
                 ms_payload = _build_inference_payload(
@@ -664,11 +749,10 @@ def main() -> None:
                 if push_every_ckpt:
                     hf_uploader.enqueue(
                         ms_path,
-                        f"checkpoints/{ms_path.name}",
-                        f"Add milestone checkpoint {ms_path.name}",
+                        f"{hf_subdir}/{ms_path.name}",
+                        f"Add v2 milestone checkpoint {ms_path.name}",
                     )
 
-            # Overwritten atomic resume checkpoint every 2,500 steps (or on early stop / SIGTERM / final)
             if global_step % resume_every == 0 or stopped_early or sigterm_received or global_step == max_steps:
                 resume_path = save_dir / "latest_resume.pt"
                 resume_payload = _build_inference_payload(
@@ -686,8 +770,8 @@ def main() -> None:
                 if push_every_ckpt:
                     hf_uploader.enqueue(
                         resume_path,
-                        "checkpoints/latest_resume.pt",
-                        f"Update latest_resume.pt at step {global_step}",
+                        f"{hf_subdir}/latest_resume.pt",
+                        f"Update v2 latest_resume.pt at step {global_step}",
                     )
 
             if stopped_early:
@@ -696,14 +780,11 @@ def main() -> None:
                     _build_inference_payload(model, ema, cfg, global_step, val_loss_logged or best_val_loss),
                     es_path,
                 )
-                print(f"[EarlyStop] Loss saturated at step {global_step}. Saved {es_path} and stopping.", flush=True)
                 hf_uploader.enqueue(
                     es_path,
-                    "checkpoints/early_stop_final.pt",
-                    f"Add early_stop_final.pt at step {global_step}",
+                    f"{hf_subdir}/early_stop_final.pt",
+                    f"Add v2 early_stop_final.pt at step {global_step}",
                 )
-                if wb_run is not None:
-                    wb_run.log({"train/early_stopped_step": global_step}, step=global_step)
                 break
 
             if sigterm_received:
@@ -719,8 +800,8 @@ def main() -> None:
             print(f"[DONE] Saved final checkpoint -> {final_path}", flush=True)
             hf_uploader.enqueue(
                 final_path,
-                "checkpoints/final.pt",
-                f"Add final.pt at step {global_step} (best_val={best_val_loss:.5f})",
+                f"{hf_subdir}/final.pt",
+                f"Add v2 final.pt at step {global_step} (best_val={best_val_loss:.5f})",
             )
     finally:
         pbar.close()
