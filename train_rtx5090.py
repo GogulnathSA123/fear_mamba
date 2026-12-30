@@ -228,33 +228,50 @@ def _make_lr_lambda(warmup_steps: int, total_steps: int, min_ratio: float = 0.05
 
 def _build_optimizer(model: FearMambaPolicy, tcfg: Dict[str, Any]):
     base_lr = float(tcfg["learning_rate"])
+    expert_lr = float(tcfg.get("expert_lr", base_lr * 0.5))
     bagel_lr = float(tcfg.get("bagel_lora_lr", base_lr * 0.33))
     wd = float(tcfg["weight_decay"])
 
     bagel_params: List[torch.nn.Parameter] = []
+    expert_params: List[torch.nn.Parameter] = []
     other_params: List[torch.nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if name.startswith("world_model."):
             bagel_params.append(p)
+        elif name.startswith("action_expert."):
+            expert_params.append(p)
         else:
             other_params.append(p)
 
-    groups = [{"params": other_params, "lr": base_lr, "weight_decay": wd}]
+    groups: List[Dict[str, Any]] = []
+    if other_params:
+        groups.append({"params": other_params, "lr": base_lr, "weight_decay": wd})
+    if expert_params:
+        groups.append({"params": expert_params, "lr": expert_lr, "weight_decay": wd})
     if bagel_params:
         groups.append({"params": bagel_params, "lr": bagel_lr, "weight_decay": wd})
 
-    if bool(tcfg.get("use_8bit_adamw", True)) and torch.cuda.is_available():
+    print(
+        f"[train_rtx5090] Optimizer LR groups: mamba/bridge={base_lr:.2e} ({len(other_params)}), "
+        f"pi05_expert={expert_lr:.2e} ({len(expert_params)}), bagel={bagel_lr:.2e} ({len(bagel_params)})",
+        flush=True,
+    )
+
+    betas = (0.9, 0.95)
+    if bool(tcfg.get("use_8bit_adamw", False)) and torch.cuda.is_available():
         try:
             import bitsandbytes as bnb  # type: ignore[import-not-found]
 
             print("[train_rtx5090] Using bitsandbytes AdamW8bit.", flush=True)
-            return bnb.optim.AdamW8bit(groups)
+            return bnb.optim.AdamW8bit(groups, betas=betas)
         except Exception as exc:
             print(f"[train_rtx5090] Falling back to torch.optim.AdamW ({exc}).", flush=True)
 
-    return torch.optim.AdamW(groups)
+    use_fused = torch.cuda.is_available()
+    print(f"[train_rtx5090] Using full fp32 torch.optim.AdamW (betas={betas}, fused={use_fused}).", flush=True)
+    return torch.optim.AdamW(groups, betas=betas, fused=use_fused)
 
 
 @torch.no_grad()
@@ -341,6 +358,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--resume", type=str, default=None, help="Path to latest_resume.pt or hf:<path_in_repo>")
+    parser.add_argument("--init-from", type=str, default=None, help="Warm-start weights/EMA/step from best_val.pt or hf:<path_in_repo> with a fresh optimizer/LR warmup")
     parser.add_argument("--delete-resume-after-load", action="store_true", help="Delete local --resume file right after loading into memory")
     parser.add_argument("--disable-bagel", action="store_true")
     parser.add_argument("--mock-backbones", action="store_true")
@@ -547,20 +565,46 @@ def main() -> None:
     best_val_loss = float("inf")
     no_improve_evals = 0
 
-    if args.resume:
-        resume_src = args.resume
-        downloaded_tmp: Optional[Path] = None
-        if resume_src.startswith("hf:"):
+    def _resolve_ckpt_path(src: str) -> Tuple[str, bool]:
+        if src.startswith("hf:"):
             from huggingface_hub import hf_hub_download
 
-            hf_rel = resume_src[3:].lstrip("/")
+            hf_rel = src[3:].lstrip("/")
             token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-            resume_src = hf_hub_download(
+            local_fp = hf_hub_download(
                 repo_id=str(cfg["huggingface"]["repo_id"]),
                 filename=hf_rel,
                 token=token,
             )
-            downloaded_tmp = Path(resume_src)
+            return local_fp, True
+        return src, False
+
+    if args.init_from:
+        init_path, _is_hf = _resolve_ckpt_path(args.init_from)
+        ckpt_i = torch.load(init_path, map_location="cpu", weights_only=False)
+        sd_key = "ema_state_dict" if "ema_state_dict" in ckpt_i else "trainable_state_dict"
+        model.load_trainable_state_dict(ckpt_i[sd_key])
+        ema.load_state_dict(ckpt_i[sd_key])
+        global_step = int(ckpt_i.get("global_step", 0))
+        best_val_loss = float(ckpt_i.get("val_loss", float("inf")))
+        del ckpt_i
+        # Fresh warmup from global_step -> global_step + warmup_steps -> cosine decay to max_steps
+        rem_steps = max(1, max_steps - global_step)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lr_lambda=_make_lr_lambda(
+                warmup_steps=int(tcfg["warmup_steps"]),
+                total_steps=rem_steps,
+                min_ratio=float(tcfg.get("min_lr_ratio", 0.05)),
+            ),
+        )
+        print(
+            f"[train_rtx5090] Warm-started weights+EMA ({sd_key}) from {args.init_from} "
+            f"at step={global_step}, best_val={best_val_loss:.6f} (fresh fp32 optimizer & {tcfg['warmup_steps']}-step warmup).",
+            flush=True,
+        )
+    elif args.resume:
+        resume_src, is_hf = _resolve_ckpt_path(args.resume)
         ckpt_r = torch.load(resume_src, map_location="cpu", weights_only=False)
         model.load_trainable_state_dict(ckpt_r["trainable_state_dict"])
         ema.load_state_dict(ckpt_r["ema_state_dict"])
@@ -570,7 +614,7 @@ def main() -> None:
         best_val_loss = float(ckpt_r.get("best_val_loss", float("inf")))
         no_improve_evals = int(ckpt_r.get("no_improve_evals", 0))
         del ckpt_r
-        if args.delete_resume_after_load and downloaded_tmp is None:
+        if args.delete_resume_after_load and not is_hf:
             Path(resume_src).unlink(missing_ok=True)
             print(f"[train_rtx5090] Deleted local resume file {resume_src} after load.", flush=True)
         print(
@@ -675,8 +719,11 @@ def main() -> None:
     es_min_steps = int(tcfg.get("early_stop_min_steps", 999999))
     es_patience = int(tcfg.get("early_stop_patience", 999))
     es_min_delta = float(tcfg.get("early_stop_min_delta", 1e-4))
-    grad_clip = float(tcfg.get("grad_clip", 1.0))
+    grad_clip = float(tcfg.get("grad_clip", 0.5))
+    max_grad_norm_skip = float(tcfg.get("max_grad_norm_skip", 25.0))
     state_noise_std = float(tcfg.get("state_noise_std", 0.015))
+    start_step = global_step
+    skipped_steps = 0
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -721,10 +768,24 @@ def main() -> None:
                 for k in acc_metrics:
                     acc_metrics[k] += m[k] / grad_accum
 
-            torch.nn.utils.clip_grad_norm_(
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(
                 [p for p in model.parameters() if p.requires_grad],
                 max_norm=grad_clip,
             )
+            grad_norm = float(grad_norm_t.item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
+            step_skipped = (not math.isfinite(grad_norm)) or (
+                (global_step - start_step) > 50 and grad_norm > max_grad_norm_skip
+            )
+            if step_skipped:
+                skipped_steps += 1
+                optimizer.zero_grad(set_to_none=True)
+                print(
+                    f"\n[Guard] Skipped optimizer step at global_step={global_step} "
+                    f"(grad_norm={grad_norm:.2f}, total_skipped={skipped_steps}).",
+                    flush=True,
+                )
+                continue
+
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
@@ -740,6 +801,7 @@ def main() -> None:
                 loss=f"{acc_metrics['total']:.4f}",
                 xyz=f"{acc_metrics['fm_xyz']:.4f}",
                 rot=f"{acc_metrics['fm_rot6d']:.4f}",
+                gn=f"{grad_norm:.2f}",
                 lr=f"{lr_now:.2e}",
                 vram=f"{vram_gb:.1f}G",
             )
@@ -753,6 +815,8 @@ def main() -> None:
                         "train/fm_grip": acc_metrics["fm_grip"],
                         "train/bce_grip": acc_metrics["bce_grip"],
                         "train/fm_base": acc_metrics["fm_base"],
+                        "train/grad_norm": grad_norm,
+                        "train/skipped_steps": skipped_steps,
                         "train/lr": lr_now,
                         "sys/vram_gb": vram_gb,
                         "sys/sec_per_step": dt,

@@ -439,8 +439,8 @@ class PurePyTorchMamba2Block(nn.Module):
         x, B, C = torch.split(xBC_conv, [self.d_inner, self.d_state, self.d_state], dim=-1)
 
         x_heads = x.view(u.shape[0], u.shape[1], self.nheads, self.headdim)
-        dt_pos = F.softplus(dt + self.dt_bias)
-        A = -torch.exp(self.A_log)
+        dt_pos = F.softplus((dt + self.dt_bias).float()).clamp(max=10.0)
+        A = -torch.exp(self.A_log.float().clamp(-10.0, 5.0))
 
         y = self._ssd_chunked(x_heads, dt_pos, A, B, C)
         y = y + x_heads * self.D.view(1, 1, self.nheads, 1).to(y.dtype)
