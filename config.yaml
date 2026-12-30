@@ -95,9 +95,9 @@ training:
   use_8bit_adamw: true
   gradient_checkpointing: false
   compile_modules: true        # In-place torch.compile on DINOv2, Mamba-2, and pi0.5 layers
-  batch_size: 24               # 24 x 3 = 72 effective batch size (~27-30 GB VRAM on RTX 5090)
+  batch_size: 24               # 24 x 3 = 72 effective batch size (~26-28 GB VRAM on RTX 5090)
   grad_accum_steps: 3
-  max_steps: 80000
+  max_steps: 200000
   learning_rate: 1.5e-4
   bagel_lora_lr: 5.0e-5
   weight_decay: 1.0e-2
