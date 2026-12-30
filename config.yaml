@@ -137,3 +137,4 @@ huggingface:
   subdir: "checkpoints_v2"
   private: false
   push_every_checkpoint: true
+  delete_local_after_upload: true  # Stage temporarily, push to HF, then unlink local .pt immediately

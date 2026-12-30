@@ -108,7 +108,7 @@ class HFCheckpointUploader:
         self.private = private
         self.enabled = bool(enabled and repo_id)
         self._api: Any = None
-        self._queue: "queue.Queue[Optional[Tuple[Path, str, str]]]" = queue.Queue()
+        self._queue: "queue.Queue[Optional[Tuple[Path, str, str, bool]]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
 
         if not self.enabled:
@@ -147,34 +147,64 @@ class HFCheckpointUploader:
             if item is None:
                 self._queue.task_done()
                 break
-            local_path, path_in_repo, commit_message = item
+            local_path, path_in_repo, commit_message, delete_after_upload = item
             try:
                 if not local_path.exists():
                     print(f"[HF Upload WARNING] File missing, skipping: {local_path}", flush=True)
                 else:
-                    self._api.upload_file(
-                        path_or_fileobj=str(local_path),
-                        path_in_repo=path_in_repo,
-                        repo_id=self.repo_id,
-                        repo_type="model",
-                        commit_message=commit_message,
-                    )
-                    print(
-                        f"[HF Upload] Pushed {local_path.name} -> {self.repo_id}/{path_in_repo}",
-                        flush=True,
-                    )
-            except Exception as exc:
-                print(
-                    f"[HF Upload WARNING] Failed uploading {local_path} -> {self.repo_id}/{path_in_repo}: {exc}",
-                    flush=True,
-                )
+                    uploaded = False
+                    last_exc: Optional[Exception] = None
+                    for attempt in range(1, 4):
+                        try:
+                            self._api.upload_file(
+                                path_or_fileobj=str(local_path),
+                                path_in_repo=path_in_repo,
+                                repo_id=self.repo_id,
+                                repo_type="model",
+                                commit_message=commit_message,
+                            )
+                            uploaded = True
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if attempt < 3:
+                                wait_s = 5 * attempt
+                                print(
+                                    f"[HF Upload WARNING] Attempt {attempt}/3 failed for {path_in_repo} ({exc}); retrying in {wait_s}s...",
+                                    flush=True,
+                                )
+                                time.sleep(wait_s)
+                    if uploaded:
+                        print(
+                            f"[HF Upload] Pushed {local_path.name} -> {self.repo_id}/{path_in_repo}",
+                            flush=True,
+                        )
+                        if delete_after_upload:
+                            local_path.unlink(missing_ok=True)
+                            print(
+                                f"[HF Upload] Deleted local staging file {local_path.name} (HF-only mode).",
+                                flush=True,
+                            )
+                    else:
+                        print(
+                            f"[HF Upload WARNING] Failed uploading {local_path} -> {self.repo_id}/{path_in_repo} after 3 attempts: {last_exc}",
+                            flush=True,
+                        )
+                        if delete_after_upload:
+                            local_path.unlink(missing_ok=True)
             finally:
                 self._queue.task_done()
 
-    def enqueue(self, local_path: Path, path_in_repo: str, commit_message: str) -> None:
+    def enqueue(
+        self,
+        local_path: Path,
+        path_in_repo: str,
+        commit_message: str,
+        delete_after_upload: bool = False,
+    ) -> None:
         if not self.enabled or self._thread is None:
             return
-        self._queue.put((Path(local_path), path_in_repo, commit_message))
+        self._queue.put((Path(local_path), path_in_repo, commit_message, bool(delete_after_upload)))
 
     def flush_and_close(self) -> None:
         if not self.enabled or self._thread is None:
@@ -310,7 +340,8 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
-    parser.add_argument("--resume", type=str, default=None, help="Path to latest_resume.pt")
+    parser.add_argument("--resume", type=str, default=None, help="Path to latest_resume.pt or hf:<path_in_repo>")
+    parser.add_argument("--delete-resume-after-load", action="store_true", help="Delete local --resume file right after loading into memory")
     parser.add_argument("--disable-bagel", action="store_true")
     parser.add_argument("--mock-backbones", action="store_true")
     parser.add_argument("--wandb-mode", type=str, default=None, choices=["online", "offline", "disabled"])
@@ -517,7 +548,20 @@ def main() -> None:
     no_improve_evals = 0
 
     if args.resume:
-        ckpt_r = torch.load(args.resume, map_location="cpu", weights_only=False)
+        resume_src = args.resume
+        downloaded_tmp: Optional[Path] = None
+        if resume_src.startswith("hf:"):
+            from huggingface_hub import hf_hub_download
+
+            hf_rel = resume_src[3:].lstrip("/")
+            token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            resume_src = hf_hub_download(
+                repo_id=str(cfg["huggingface"]["repo_id"]),
+                filename=hf_rel,
+                token=token,
+            )
+            downloaded_tmp = Path(resume_src)
+        ckpt_r = torch.load(resume_src, map_location="cpu", weights_only=False)
         model.load_trainable_state_dict(ckpt_r["trainable_state_dict"])
         ema.load_state_dict(ckpt_r["ema_state_dict"])
         optimizer.load_state_dict(ckpt_r["optimizer_state_dict"])
@@ -525,6 +569,10 @@ def main() -> None:
         global_step = int(ckpt_r["global_step"])
         best_val_loss = float(ckpt_r.get("best_val_loss", float("inf")))
         no_improve_evals = int(ckpt_r.get("no_improve_evals", 0))
+        del ckpt_r
+        if args.delete_resume_after_load and downloaded_tmp is None:
+            Path(resume_src).unlink(missing_ok=True)
+            print(f"[train_rtx5090] Deleted local resume file {resume_src} after load.", flush=True)
         print(
             f"[train_rtx5090] Resumed from {args.resume} at step={global_step}, best_val={best_val_loss:.6f}",
             flush=True,
@@ -548,6 +596,37 @@ def main() -> None:
         enabled=bool(hf_cfg.get("enabled", False)),
     )
     push_every_ckpt = bool(hf_cfg.get("push_every_checkpoint", True))
+    hf_only_ckpts = bool(hf_cfg.get("delete_local_after_upload", False)) and hf_uploader.enabled
+    if hf_only_ckpts:
+        print(
+            f"[train_rtx5090] HF-only checkpoint mode active: checkpoints upload to "
+            f"{hf_uploader.repo_id}/{hf_subdir}/ and are deleted locally immediately after upload.",
+            flush=True,
+        )
+
+    def _save_and_push_checkpoint(
+        payload: Dict[str, Any],
+        filename: str,
+        step_idx: int,
+        commit_message: str,
+        force_push: bool = False,
+    ) -> None:
+        if hf_only_ckpts:
+            stage_path = save_dir / f".hf_stage_{step_idx:06d}_{filename}"
+            _atomic_torch_save(payload, stage_path)
+            hf_uploader.enqueue(
+                stage_path,
+                f"{hf_subdir}/{filename}",
+                commit_message,
+                delete_after_upload=True,
+            )
+            print(f"[Checkpoint] Staged {filename} (step={step_idx}) for HF-only push.", flush=True)
+        else:
+            local_path = save_dir / filename
+            _atomic_torch_save(payload, local_path)
+            print(f"[Checkpoint] Saved {local_path} (step={step_idx}).", flush=True)
+            if push_every_ckpt or force_push:
+                hf_uploader.enqueue(local_path, f"{hf_subdir}/{filename}", commit_message, delete_after_upload=False)
     hf_uploader.enqueue(Path(args.config), f"{hf_subdir}/config.yaml", f"Upload {hf_subdir}/config.yaml")
     norm_cache = cfg["paths"].get("norm_stats_cache")
     if norm_cache and Path(norm_cache).exists():
@@ -719,16 +798,14 @@ def main() -> None:
                 if val_loss < best_val_loss - es_min_delta:
                     best_val_loss = val_loss
                     no_improve_evals = 0
-                    best_path = save_dir / "best_val.pt"
                     best_payload = _build_inference_payload(model, ema, cfg, global_step, val_loss)
-                    _atomic_torch_save(best_payload, best_path)
-                    print(f"[Checkpoint] New best_val.pt saved (val_loss={best_val_loss:.5f}).", flush=True)
-                    if push_every_ckpt:
-                        hf_uploader.enqueue(
-                            best_path,
-                            f"{hf_subdir}/best_val.pt",
-                            f"Update v2 best_val.pt (step={global_step}, val_loss={best_val_loss:.5f})",
-                        )
+                    _save_and_push_checkpoint(
+                        best_payload,
+                        "best_val.pt",
+                        global_step,
+                        f"Update v2 best_val.pt (step={global_step}, val_loss={best_val_loss:.5f})",
+                    )
+                    print(f"[Checkpoint] New best_val.pt (val_loss={best_val_loss:.5f}).", flush=True)
                 elif global_step >= es_min_steps:
                     no_improve_evals += 1
                     print(
@@ -740,21 +817,18 @@ def main() -> None:
                         stopped_early = True
 
             if global_step % milestone_every == 0:
-                ms_path = save_dir / f"step_{global_step:06d}.pt"
+                ms_name = f"step_{global_step:06d}.pt"
                 ms_payload = _build_inference_payload(
                     model, ema, cfg, global_step, val_loss_logged if val_loss_logged is not None else best_val_loss
                 )
-                _atomic_torch_save(ms_payload, ms_path)
-                print(f"[Checkpoint] Permanent milestone saved -> {ms_path}", flush=True)
-                if push_every_ckpt:
-                    hf_uploader.enqueue(
-                        ms_path,
-                        f"{hf_subdir}/{ms_path.name}",
-                        f"Add v2 milestone checkpoint {ms_path.name}",
-                    )
+                _save_and_push_checkpoint(
+                    ms_payload,
+                    ms_name,
+                    global_step,
+                    f"Add v2 milestone checkpoint {ms_name}",
+                )
 
             if global_step % resume_every == 0 or stopped_early or sigterm_received or global_step == max_steps:
-                resume_path = save_dir / "latest_resume.pt"
                 resume_payload = _build_inference_payload(
                     model, ema, cfg, global_step, val_loss_logged if val_loss_logged is not None else best_val_loss
                 )
@@ -766,24 +840,20 @@ def main() -> None:
                         "no_improve_evals": no_improve_evals,
                     }
                 )
-                _atomic_torch_save(resume_payload, resume_path)
-                if push_every_ckpt:
-                    hf_uploader.enqueue(
-                        resume_path,
-                        f"{hf_subdir}/latest_resume.pt",
-                        f"Update v2 latest_resume.pt at step {global_step}",
-                    )
+                _save_and_push_checkpoint(
+                    resume_payload,
+                    "latest_resume.pt",
+                    global_step,
+                    f"Update v2 latest_resume.pt at step {global_step}",
+                )
 
             if stopped_early:
-                es_path = save_dir / "early_stop_final.pt"
-                _atomic_torch_save(
+                _save_and_push_checkpoint(
                     _build_inference_payload(model, ema, cfg, global_step, val_loss_logged or best_val_loss),
-                    es_path,
-                )
-                hf_uploader.enqueue(
-                    es_path,
-                    f"{hf_subdir}/early_stop_final.pt",
+                    "early_stop_final.pt",
+                    global_step,
                     f"Add v2 early_stop_final.pt at step {global_step}",
+                    force_push=True,
                 )
                 break
 
@@ -792,17 +862,14 @@ def main() -> None:
                 break
 
         if not stopped_early and not sigterm_received:
-            final_path = save_dir / "final.pt"
-            _atomic_torch_save(
+            _save_and_push_checkpoint(
                 _build_inference_payload(model, ema, cfg, global_step, best_val_loss),
-                final_path,
-            )
-            print(f"[DONE] Saved final checkpoint -> {final_path}", flush=True)
-            hf_uploader.enqueue(
-                final_path,
-                f"{hf_subdir}/final.pt",
+                "final.pt",
+                global_step,
                 f"Add v2 final.pt at step {global_step} (best_val={best_val_loss:.5f})",
+                force_push=True,
             )
+            print(f"[DONE] Finished training at step {global_step}.", flush=True)
     finally:
         pbar.close()
         hf_uploader.flush_and_close()
