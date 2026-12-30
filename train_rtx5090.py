@@ -232,30 +232,49 @@ def _build_optimizer(model: FearMambaPolicy, tcfg: Dict[str, Any]):
     bagel_lr = float(tcfg.get("bagel_lora_lr", base_lr * 0.33))
     wd = float(tcfg["weight_decay"])
 
-    bagel_params: List[torch.nn.Parameter] = []
-    expert_params: List[torch.nn.Parameter] = []
-    other_params: List[torch.nn.Parameter] = []
+    def _no_decay(name: str, p: torch.nn.Parameter) -> bool:
+        lname = name.lower()
+        return (
+            p.ndim < 2
+            or lname.endswith(".bias")
+            or "norm" in lname
+            or "a_log" in lname
+            or "dt_bias" in lname
+            or "embed" in lname
+            or lname.endswith(".d")
+        )
+
+    buckets: Dict[Tuple[str, bool], List[torch.nn.Parameter]] = {
+        ("other", True): [],
+        ("other", False): [],
+        ("expert", True): [],
+        ("expert", False): [],
+        ("bagel", True): [],
+        ("bagel", False): [],
+    }
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        nd = _no_decay(name, p)
         if name.startswith("world_model."):
-            bagel_params.append(p)
+            buckets[("bagel", nd)].append(p)
         elif name.startswith("action_expert."):
-            expert_params.append(p)
+            buckets[("expert", nd)].append(p)
         else:
-            other_params.append(p)
+            buckets[("other", nd)].append(p)
 
+    lr_map = {"other": base_lr, "expert": expert_lr, "bagel": bagel_lr}
     groups: List[Dict[str, Any]] = []
-    if other_params:
-        groups.append({"params": other_params, "lr": base_lr, "weight_decay": wd})
-    if expert_params:
-        groups.append({"params": expert_params, "lr": expert_lr, "weight_decay": wd})
-    if bagel_params:
-        groups.append({"params": bagel_params, "lr": bagel_lr, "weight_decay": wd})
+    for (g_name, nd), params in buckets.items():
+        if params:
+            groups.append({"params": params, "lr": lr_map[g_name], "weight_decay": 0.0 if nd else wd})
 
+    n_other = len(buckets[("other", True)]) + len(buckets[("other", False)])
+    n_expert = len(buckets[("expert", True)]) + len(buckets[("expert", False)])
+    n_bagel = len(buckets[("bagel", True)]) + len(buckets[("bagel", False)])
     print(
-        f"[train_rtx5090] Optimizer LR groups: mamba/bridge={base_lr:.2e} ({len(other_params)}), "
-        f"pi05_expert={expert_lr:.2e} ({len(expert_params)}), bagel={bagel_lr:.2e} ({len(bagel_params)})",
+        f"[train_rtx5090] Optimizer LR groups (no-WD on 1D/norm/SSM): mamba/bridge={base_lr:.2e} ({n_other}), "
+        f"pi05_expert={expert_lr:.2e} ({n_expert}), bagel={bagel_lr:.2e} ({n_bagel})",
         flush=True,
     )
 
@@ -724,6 +743,7 @@ def main() -> None:
     state_noise_std = float(tcfg.get("state_noise_std", 0.015))
     start_step = global_step
     skipped_steps = 0
+    consecutive_skips = 0
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -778,13 +798,19 @@ def main() -> None:
             )
             if step_skipped:
                 skipped_steps += 1
+                consecutive_skips += 1
                 optimizer.zero_grad(set_to_none=True)
                 print(
                     f"\n[Guard] Skipped optimizer step at global_step={global_step} "
-                    f"(grad_norm={grad_norm:.2f}, total_skipped={skipped_steps}).",
+                    f"(grad_norm={grad_norm:.2f}, consecutive={consecutive_skips}, total_skipped={skipped_steps}).",
                     flush=True,
                 )
+                if consecutive_skips >= 25:
+                    raise RuntimeError(
+                        f"Aborting: {consecutive_skips} consecutive grad-norm skips at step {global_step} (grad_norm={grad_norm:.2f})."
+                    )
                 continue
+            consecutive_skips = 0
 
             optimizer.step()
             scheduler.step()

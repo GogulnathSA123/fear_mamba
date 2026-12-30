@@ -98,11 +98,11 @@ training:
   batch_size: 20               # 20 x 3 = 60 effective batch size (~26-28 GB VRAM w/ fp32 AdamW)
   grad_accum_steps: 3
   max_steps: 200000
-  learning_rate: 8.0e-5        # Mamba-2 + bridge LR (safe for long 200k cosine schedule)
-  expert_lr: 4.0e-5            # Pretrained pi0.5 Gemma Action Expert LR (official fine-tune scale)
-  bagel_lora_lr: 3.0e-5
+  learning_rate: 3.5e-5        # Mamba-2 + bridge LR (well inside measured stable band < 5.6e-5)
+  expert_lr: 2.0e-5            # Pretrained pi0.5 Gemma Action Expert LR (official openpi fine-tune scale)
+  bagel_lora_lr: 1.5e-5
   weight_decay: 1.0e-2
-  warmup_steps: 1000
+  warmup_steps: 500
   min_lr_ratio: 0.05
   grad_clip: 0.5
   max_grad_norm_skip: 25.0     # Divergence guard: skip optimizer step on extreme/non-finite spikes
